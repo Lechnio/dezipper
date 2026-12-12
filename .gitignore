@@ -1,0 +1,13 @@
+# Build output
+/target/
+
+# Files archpass writes next to the archives it analyzes
+*.hash
+*.archpass-resume
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
