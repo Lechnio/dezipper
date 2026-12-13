@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Everything for lengths < `len` has been checked, and for length `len` the
 /// indices < `idx`. (For a dictionary `idx` is the word-rule number and `len` is unused.)
@@ -20,6 +22,20 @@ pub enum Outcome {
     Found(String),
     Exhausted,
     Stopped(Resume),
+}
+
+/// What a search gets from its caller: the stop request (Ctrl+C) and where to
+/// note the matches it cannot confirm.
+#[derive(Default)]
+pub struct Control {
+    pub stop: Arc<AtomicBool>,
+    pub possible: crate::check::Possible,
+}
+
+impl Control {
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
 }
 
 pub struct State {
@@ -40,7 +56,7 @@ pub struct State {
 
 pub fn path_for(archive: &Path) -> PathBuf {
     let mut s = archive.as_os_str().to_os_string();
-    s.push(".archpass-resume");
+    s.push(".dezipper-resume");
     PathBuf::from(s)
 }
 

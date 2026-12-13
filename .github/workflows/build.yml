@@ -1,0 +1,30 @@
+# Author: Lechnio (https://github.com/Lechnio)
+# Builds the release dezipper.exe on Windows and keeps it as a downloadable artifact.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Upload dezipper.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: dezipper-windows-x64
+          path: target/release/dezipper.exe
+          if-no-files-found: error

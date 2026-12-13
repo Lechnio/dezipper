@@ -1,6 +1,7 @@
 // Author: Lechnio (https://github.com/Lechnio)
 // OpenCL kernels: mask candidate generation + PBKDF2 for RAR5 and ZIP-AES,
-// key schedule + deflate filter for ZipCrypto.
+// the SHA-1 / SHA-256 key derivations of RAR 3.x and 7-Zip, and key schedule
+// + deflate / CRC filters for ZipCrypto.
 // Each work-item tests the password with index (base + global_id).
 //
 // All hashing works on big-endian 32-bit words. Every PBKDF2 iteration hashes
@@ -158,23 +159,34 @@ inline void hmac1_pads(const u32* key, u32* ip, u32* op) {
     sha1_init(op); sha1_block(op, w);
 }
 
-inline void hmac1_outer(const u32* op, const u32* inner, u32* out) {
-    u32 w[16];
-    for (int i = 0; i < 5; i++) { w[i] = inner[i]; out[i] = op[i]; }
-    w[5] = 0x80000000;
-    for (int i = 6; i < 15; i++) w[i] = 0;
-    w[15] = (64 + 20) * 8;
-    sha1_block(out, w);
+// SHA-1 of a 20-byte message that follows one 64-byte block (an HMAC pad).
+// The full 80-word schedule with its constant words lets the compiler fold
+// them away; a rolling 16-word schedule hides most of them. ~9% faster.
+#define S1R(f, k, wv) { u32 t_ = ROTL(a,5) + (f) + e + (k) + (wv); e = d; d = c; c = ROTL(b,30); b = a; a = t_; }
+inline void sha1_20(const u32* init, const u32* m, u32* out) {
+    u32 a=init[0], b=init[1], c=init[2], d=init[3], e=init[4];
+    u32 W[80];
+    W[0]=m[0]; W[1]=m[1]; W[2]=m[2]; W[3]=m[3]; W[4]=m[4];
+    W[5]=0x80000000; for (int i = 6; i < 15; i++) W[i] = 0; W[15] = (64 + 20) * 8;
+    #pragma unroll
+    for (int i = 16; i < 80; i++) W[i] = ROTL(W[i-3] ^ W[i-8] ^ W[i-14] ^ W[i-16], 1);
+    #pragma unroll
+    for (int i = 0; i < 20; i++) S1R(CH(b,c,d), 0x5a827999, W[i]);
+    #pragma unroll
+    for (int i = 20; i < 40; i++) S1R(b^c^d, 0x6ed9eba1, W[i]);
+    #pragma unroll
+    for (int i = 40; i < 60; i++) S1R(MAJ(b,c,d), 0x8f1bbcdc, W[i]);
+    #pragma unroll
+    for (int i = 60; i < 80; i++) S1R(b^c^d, 0xca62c1d6, W[i]);
+    out[0]=init[0]+a; out[1]=init[1]+b; out[2]=init[2]+c; out[3]=init[3]+d; out[4]=init[4]+e;
 }
 
+inline void hmac1_outer(const u32* op, const u32* inner, u32* out) { sha1_20(op, inner, out); }
+
 inline void hmac1_iterate(const u32* ip, const u32* op, u32* u) {
-    u32 w[16], st[5];
-    for (int i = 0; i < 5; i++) { w[i] = u[i]; st[i] = ip[i]; }
-    w[5] = 0x80000000;
-    for (int i = 6; i < 15; i++) w[i] = 0;
-    w[15] = (64 + 20) * 8;
-    sha1_block(st, w);
-    hmac1_outer(op, st, u);
+    u32 st[5];
+    sha1_20(ip, u, st);
+    sha1_20(op, st, u);
 }
 
 // ZIP-AES prefilter: only the PBKDF2 block holding the 2-byte verifier, which
@@ -222,7 +234,7 @@ __kernel void zipaes(__constant u8* cs, u32 cs_len, u32 plen, u64 base, u64 n,
 // the counter is or-ed in only for the words that overlap it.
 
 #define RAR3_ROUNDS 0x40000u
-#define RAR3_MAX_CHUNK (2 * RAR3_MAX_PW + 11)
+#define RAR3_MAX_CHUNK (2 * KDF_MAX_PW + 11)
 #define RAR3_MAX_GROUP 256
 
 // W[q] for this work-item; stored column-wise in local memory (no bank conflicts).
@@ -295,6 +307,76 @@ void rar3(__constant u8* cs, u32 cs_len, u32 plen, u64 base, u64 n,
 
     __global u32* o = out + gid * 8;
     for (int i = 0; i < 4; i++) { o[i] = st[i]; o[4 + i] = iv[i]; }
+}
+
+// ================================================================= 7-Zip
+// SHA-256 over 2^cycles repetitions of salt || password (UTF-16LE) || 64-bit
+// counter, built from word templates as in the RAR 3.x kernel. Outputs the
+// 8-word key; AES and the CRC are checked on the CPU.
+
+#define SZ_MAX_CHUNK (SEVENZIP_MAX_SALT + 2 * KDF_MAX_PW + 8)
+#define SZ_GROUP 128
+
+// The 4 stream bytes at chunk offset q of chunk number `chunk` (its counter).
+inline u32 sz_word(__local const u32* W, u32 q, u32 c, u64 chunk) {
+    u32 word = W_AT(q);
+    if (q + 3 >= c - 8) {
+        for (u32 i = 0; i < 4; i++) {
+            u32 r = q + i;
+            if (r >= c - 8 && r < c) word |= (u32)((chunk >> (8 * (r - (c - 8)))) & 0xff) << (24 - 8 * i);
+        }
+    }
+    return word;
+}
+
+__kernel __attribute__((reqd_work_group_size(SZ_GROUP, 1, 1)))
+void sevenzip(__constant u8* cs, u32 cs_len, u32 plen, u64 base, u64 n,
+              __constant u8* salt, u32 salt_len, u32 cycles, __global u32* out) {
+    __local u32 W[SZ_MAX_CHUNK * SZ_GROUP];
+    u64 gid = get_global_id(0);
+    if (gid >= n) return;
+
+    u8 t[SZ_MAX_CHUNK];
+    u32 c = salt_len + 2 * plen + 8;
+    for (u32 i = 0; i < salt_len; i++) t[i] = salt[i];
+    u64 idx = base + gid;
+    for (int i = (int)plen - 1; i >= 0; i--) {
+        t[salt_len + 2 * i] = cs[idx % cs_len];
+        t[salt_len + 2 * i + 1] = 0;
+        idx /= cs_len;
+    }
+    for (u32 i = c - 8; i < c; i++) t[i] = 0;
+    for (u32 q = 0, q1 = 1 % c, q2 = 2 % c, q3 = 3 % c; q < c; q++) {
+        W_AT(q) = (u32)t[q] << 24 | (u32)t[q1] << 16 | (u32)t[q2] << 8 | t[q3];
+        q1 = q1 + 1 == c ? 0 : q1 + 1; q2 = q2 + 1 == c ? 0 : q2 + 1; q3 = q3 + 1 == c ? 0 : q3 + 1;
+    }
+
+    u32 st[8], x[16];
+    sha256_init(st);
+    u32 q = 0;
+    u64 chunk = 0;
+    u32 passes = 1u << (cycles - 6);   // 64 chunks fill exactly c blocks
+    for (u32 pass = 0; pass < passes; pass++) {
+        for (u32 blk = 0; blk < c; blk++) {
+            #pragma unroll
+            for (int k = 0; k < 16; k++) {
+                x[k] = sz_word(W, q, c, chunk);
+                q += 4;
+                if (q >= c) { q -= c; chunk++; }
+            }
+            sha256_block(st, x);
+        }
+    }
+    // the stream is a whole number of blocks: the padding block is constant
+    u64 bits = ((u64)c << cycles) * 8;
+    for (int i = 0; i < 16; i++) x[i] = 0;
+    x[0] = 0x80000000u;
+    x[14] = (u32)(bits >> 32);
+    x[15] = (u32)bits;
+    sha256_block(st, x);
+
+    __global u32* o = out + gid * 8;
+    for (int i = 0; i < 8; i++) o[i] = st[i];
 }
 
 // ================================================================= ZipCrypto
@@ -433,6 +515,7 @@ inline int zc_headers_ok(const u32* pk, u32 last_char, __constant u8* headers, _
 __kernel void zipcrypto_deflate(__constant u8* cs, u32 cs_len, u32 plen, u64 base, u64 n,
                                 __constant u8* headers, __constant u8* checks, u32 nfiles,
                                 __global const u8* body, u32 body_len, u32 crc32, u64 unp,
+                                __constant u8* known, u32 known_len,
                                 __constant u32* crc_table, __global u32* result) {
     __local u32 crc[256];
     zc_load_table(crc_table, crc);
@@ -458,6 +541,7 @@ __kernel void zipcrypto_deflate(__constant u8* cs, u32 cs_len, u32 plen, u64 bas
 __kernel void zipcrypto_stored(__constant u8* cs, u32 cs_len, u32 plen, u64 base, u64 n,
                                __constant u8* headers, __constant u8* checks, u32 nfiles,
                                __global const u8* body, u32 body_len, u32 crc32, u64 unp,
+                               __constant u8* known, u32 known_len,
                                __constant u32* crc_table, __global u32* result) {
     __local u32 crc[256];
     __local u32 queue_keys[ZC_QUEUE * 3], queue_ids[ZC_QUEUE], queued;
@@ -470,6 +554,10 @@ __kernel void zipcrypto_stored(__constant u8* cs, u32 cs_len, u32 plen, u64 base
         zc_prefix_keys(cs, cs_len, plen, base + gid, crc, pk);
         for (u32 d = 0; d < cs_len; d++) {
             if (!zc_headers_ok(pk, cs[d], headers, checks, nfiles, crc, test)) continue;
+            // --known-start: the file type's header, before the costly CRC
+            u32 k[3] = {test[0], test[1], test[2]}, i = 0;
+            while (i < known_len && zc_dec(k, body[i], crc) == known[i]) i++;
+            if (i < known_len) continue;
             u32 id = (u32)(gid * cs_len + d), slot = atomic_inc(&queued);
             if (slot < ZC_QUEUE) {
                 queue_keys[3 * slot] = test[0]; queue_keys[3 * slot + 1] = test[1]; queue_keys[3 * slot + 2] = test[2];

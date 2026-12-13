@@ -5,24 +5,24 @@ use crate::archive::Kind;
 use crate::candidates::{Dict, DictJobs, Jobs, Mask, MaskJobs};
 use crate::check::{accept, cpu_batch};
 use crate::log::Progress;
-use crate::state::{Outcome, Resume};
+use crate::state::{Control, Outcome, Resume};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub fn run_mask(kind: &Kind, mask: &Mask, threads: usize, stop: Arc<AtomicBool>, resume: Option<Resume>) -> Outcome {
-    run(kind, &MaskJobs::new(mask, cpu_batch(kind)), threads, &stop, resume)
+pub fn run_mask(kind: &Kind, mask: &Mask, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
+    run(kind, &MaskJobs::new(mask, cpu_batch(kind)), threads, ctl, resume)
 }
 
-pub fn run_dict(kind: &Kind, dict: &Dict, threads: usize, stop: Arc<AtomicBool>, resume: Option<Resume>) -> Outcome {
-    run(kind, &DictJobs::new(dict, cpu_batch(kind)), threads, &stop, resume)
+pub fn run_dict(kind: &Kind, dict: &Dict, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
+    run(kind, &DictJobs::new(dict, cpu_batch(kind)), threads, ctl, resume)
 }
 
 /// Workers take jobs in increasing order and always finish the job they took,
 /// so once all of them have exited, every job below `next` has been fully
 /// tested: that is the exact resume point.
-fn run<J: Jobs>(kind: &Kind, jobs: &J, threads: usize, stop: &AtomicBool, resume: Option<Resume>) -> Outcome {
+fn run<J: Jobs>(kind: &Kind, jobs: &J, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
     let first = resume.map(|r| jobs.job_of(r)).unwrap_or(0);
     let skipped = jobs.candidates_before(first);
     let next = AtomicU64::new(first);
@@ -34,12 +34,12 @@ fn run<J: Jobs>(kind: &Kind, jobs: &J, threads: usize, stop: &AtomicBool, resume
     thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) && !hit.load(Ordering::Relaxed) {
+                while !ctl.stopped() && !hit.load(Ordering::Relaxed) {
                     let job = next.fetch_add(1, Ordering::Relaxed);
                     if job >= jobs.count() {
                         break;
                     }
-                    if let Some(pw) = jobs.find(job, |pw| accept(kind, pw)) {
+                    if let Some(pw) = jobs.find(job, |pw| accept(kind, pw, &ctl.possible)) {
                         *found.lock().unwrap() = Some(pw);
                         hit.store(true, Ordering::Relaxed);
                         break;

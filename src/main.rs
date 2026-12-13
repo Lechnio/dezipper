@@ -1,5 +1,5 @@
 ﻿// Author: Lechnio (https://github.com/Lechnio)
-//! archpass: analyzing and recovering passwords of RAR/ZIP archives.
+//! dezipper: analyzing and recovering passwords of RAR/ZIP/7z archives.
 //! A single executable with no external runtime dependencies.
 
 mod archive;
@@ -10,17 +10,22 @@ mod check;
 mod cpu;
 mod gpu;
 mod kdf;
+mod known_file;
 mod log;
+mod sevenzip;
+#[cfg(test)]
+mod signature_compile;
+mod signatures;
 mod state;
+mod zipcrypto_attack;
 
 use archive::{Kind, Target, hex};
 use candidates::{Dict, Mask, default_rules};
 use clap::Parser;
-use state::{Outcome, Resume, State};
+use state::{Control, Outcome, Resume, State};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 const SYMBOLS: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
@@ -29,11 +34,11 @@ const EXIT_NOT_FOUND: i32 = 1;
 const EXIT_ERROR: i32 = 2;
 const EXIT_INTERRUPTED: i32 = 130;
 
-/// Analyze and brute-force the password of RAR or ZIP archive.
+/// Analyze and brute-force the password of a RAR, ZIP or 7z archive.
 #[derive(Parser)]
-#[command(name = "archpass", version, about, long_about = None)]
+#[command(name = "dezipper", version, about, long_about = None)]
 struct Cli {
-    /// Path to the .rar / .zip archive
+    /// Path to the .rar / .zip / .7z archive
     archive: PathBuf,
 
     /// Digits 0-9
@@ -86,6 +91,18 @@ struct Cli {
     /// Only detect the encryption and show the hash, do not crack
     #[arg(long)]
     hash: bool,
+
+    /// File extensions in the archive may not match the content. By default a
+    /// file stored without compression is taken to start with its type's
+    /// header (e.g. PNG), which rejects wrong passwords early; this turns that
+    /// off (slower for large stored files)
+    #[arg(long)]
+    false_extensions: bool,
+
+    /// ZipCrypto: the original of any file in the archive (matched by size and
+    /// CRC). Decrypts the whole archive without the password, usually in seconds.
+    #[arg(long, value_name = "FILE")]
+    known_file: Option<PathBuf>,
 }
 
 impl Cli {
@@ -171,7 +188,7 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> i32 {
-    let stop = stop_on_ctrl_c();
+    let ctl = stop_on_ctrl_c();
 
     if !cli.archive.is_file() {
         error!("File does not exist: {}", cli.archive.display());
@@ -180,7 +197,7 @@ fn run(cli: &Cli) -> i32 {
     let size = fs::metadata(&cli.archive).map(|m| m.len()).unwrap_or(0);
     info!("Archive     : {} ({} B)", cli.archive.display(), log::num(size as u128));
 
-    let target = match archive::analyze(&cli.archive) {
+    let target = match archive::analyze(&cli.archive, archive::Options { trust_extensions: !cli.false_extensions }) {
         Ok(t) => t,
         Err(e) => {
             error!("{e}");
@@ -194,6 +211,25 @@ fn run(cli: &Cli) -> i32 {
     }
     if cli.hash {
         return if target.hash.is_some() { EXIT_FOUND } else { EXIT_NOT_FOUND };
+    }
+    if let Some(original) = &cli.known_file {
+        if !matches!(target.kind, Some(Kind::ZipCrypto { .. })) {
+            error!("--known-file works for ZipCrypto archives only");
+            return EXIT_ERROR;
+        }
+        return match known_file::recover_keys(&cli.archive, original) {
+            Ok(keys) => write_decrypted(&cli.archive, keys),
+            Err(e) => {
+                error!("{e}");
+                EXIT_ERROR
+            }
+        };
+    }
+    if let Some(plan) = &target.zipcrypto_attack
+        && confirm_attack(plan)
+        && let Some(code) = run_zipcrypto_attack(&cli.archive, plan)
+    {
+        return code;
     }
     let Some(kind) = &target.kind else {
         error!("This archive cannot be cracked by this program (see the note above).");
@@ -219,8 +255,13 @@ fn run(cli: &Cli) -> i32 {
         }
     };
 
-    let resume = resume_point(cli, cached.as_ref(), &plan.attack.signature());
-    let (outcome, total) = match launch(kind, &plan, stop, resume) {
+    // a run that assumed a file's header covers its range only under that assumption
+    let signature = match &target.known_assumption {
+        Some(_) => format!("{}|known-header", plan.attack.signature()),
+        None => plan.attack.signature(),
+    };
+    let resume = resume_point(cli, cached.as_ref(), &signature);
+    let (outcome, total) = match launch(kind, &plan, &ctl, resume) {
         Ok(r) => r,
         Err(e) => {
             error!("{e}");
@@ -228,9 +269,9 @@ fn run(cli: &Cli) -> i32 {
         }
     };
 
-    let possible = check::take_possible();
-    if !possible.is_empty() && matches!(outcome, Outcome::Stopped(_)) {
-        info!("Possible passwords so far (only the CRC matched): {possible:?}");
+    let (possible, possible_count) = ctl.possible.take();
+    if possible_count > 0 {
+        report_possible(&cli.archive, &possible, possible_count);
     }
     match outcome {
         Outcome::Found(pw) => {
@@ -240,17 +281,18 @@ fn run(cli: &Cli) -> i32 {
             info!("========================================");
             EXIT_FOUND
         }
-        Outcome::Exhausted if !possible.is_empty() => {
+        Outcome::Exhausted if possible_count > 0 => {
             let _ = fs::remove_file(&state_path);
-            info!("Range exhausted. Possible passwords (only the CRC matched - try them on the archive):");
-            for pw in &possible {
-                info!("  {pw:?}");
-            }
+            info!("Range exhausted. The password is among the possible passwords - try them on the archive.");
             EXIT_FOUND
         }
         Outcome::Exhausted => {
             let _ = fs::remove_file(&state_path);
             info!("Password not found within the given range.");
+            if let Some(assumption) = &target.known_assumption {
+                warn!("This run assumed that {assumption}. If its extension may be wrong, the password");
+                warn!("could have been missed: run again with --false-extensions to search without that assumption.");
+            }
             EXIT_NOT_FOUND
         }
         Outcome::Stopped(position) => {
@@ -262,7 +304,7 @@ fn run(cli: &Cli) -> i32 {
                 archive: cli.archive.display().to_string(),
                 size,
                 head,
-                attack_signature: plan.attack.signature(),
+                attack_signature: signature,
                 charset,
                 min,
                 max,
@@ -275,7 +317,7 @@ fn run(cli: &Cli) -> i32 {
             match state.save(&state_path) {
                 Ok(()) => {
                     info!("State saved: {}", state_path.display());
-                    info!("Resume with:  archpass \"{}\" --resume", cli.archive.display());
+                    info!("Resume with:  dezipper \"{}\" --resume", cli.archive.display());
                 }
                 Err(e) => error!("Failed to save state: {e}"),
             }
@@ -286,15 +328,92 @@ fn run(cli: &Cli) -> i32 {
 
 /// The first Ctrl+C prints a message and asks the workers to stop; the
 /// process then exits by itself after saving the state.
-fn stop_on_ctrl_c() -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+fn stop_on_ctrl_c() -> Control {
+    let ctl = Control::default();
+    let flag = ctl.stop.clone();
     let _ = ctrlc::set_handler(move || {
         if !flag.swap(true, Ordering::SeqCst) {
             warn!("Interrupted (Ctrl+C) - finishing the current batch and saving state for resume...");
         }
     });
-    stop
+    ctl
+}
+
+/// Lists the possible passwords (a few) or says where they are (many); they
+/// are appended to `<archive>.possible.txt`, so resumed runs add to it.
+fn report_possible(archive: &Path, possible: &[String], count: u64) {
+    use std::io::Write;
+    let mut name = archive.as_os_str().to_os_string();
+    name.push(".possible.txt");
+    let path = PathBuf::from(name);
+    let written = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| possible.iter().try_for_each(|pw| writeln!(f, "{pw}")));
+    if count <= 10 {
+        info!("Possible passwords (not fully confirmable): {possible:?}");
+    } else {
+        info!("{} possible passwords (not fully confirmable) - the archive allows only a weak check", log::num(count as u128));
+    }
+    match written {
+        Ok(()) if count as usize > possible.len() => info!("The first {} were written to {}", log::num(possible.len() as u128), path.display()),
+        Ok(()) => info!("Written to {}", path.display()),
+        Err(e) => error!("Failed to write {}: {e}", path.display()),
+    }
+}
+
+/// Asks whether to run the ZipCrypto attack; Enter (or no console) means yes.
+fn confirm_attack(plan: &archive::AttackPlan) -> bool {
+    use std::io::Write;
+    info!("ZipCrypto is broken: {} ({}) holds enough known bytes to decrypt", plan.file, plan.signature.name);
+    info!("the whole archive WITHOUT the password (known-plaintext attack, usually a few minutes).");
+    print!("Run the attack instead of guessing the password? [Y/n] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    !matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no")
+}
+
+/// Recovers the keys and writes a decrypted copy of the archive; `None` if the
+/// attack found nothing and password cracking should go on.
+fn run_zipcrypto_attack(archive: &Path, plan: &archive::AttackPlan) -> Option<i32> {
+    info!("Known-plaintext attack on {} ...", plan.file);
+    let started = std::time::Instant::now();
+    let last = std::sync::Mutex::new(started);
+    let progress = |done: usize, total: usize| {
+        let mut last = last.lock().unwrap();
+        if last.elapsed().as_secs() >= 5 && total > 0 {
+            *last = std::time::Instant::now();
+            info!("Attack: {:.1}% of {} candidates", 100.0 * done as f64 / total as f64, log::num(total as u128));
+        }
+    };
+    let Some(keys) = zipcrypto_attack::attack(&plan.known(), &progress) else {
+        warn!("The attack found no keys ({} may not be a real {}) - going on with password cracking", plan.file, plan.signature.name);
+        return None;
+    };
+    info!("Keys found in {}", log::dur(started.elapsed().as_secs_f64()));
+    Some(write_decrypted(archive, keys))
+}
+
+/// Writes `<archive>.decrypted.zip` with the keys the attack recovered.
+fn write_decrypted(archive: &Path, keys: zipcrypto_attack::Keys) -> i32 {
+    info!("Keys: {:08x} {:08x} {:08x}", keys.x, keys.y, keys.z);
+    let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let out = archive.with_file_name(format!("{stem}.decrypted.zip"));
+    match archive::write_decrypted_zip(archive, keys, &out) {
+        Ok(n) => {
+            info!("========================================");
+            info!("ARCHIVE DECRYPTED: {n} files written to {}", out.display());
+            info!("========================================");
+            info!("The password itself stays unknown; the keys above open this archive (also with bkcrack -k).");
+            EXIT_FOUND
+        }
+        Err(e) => {
+            error!("{e}");
+            EXIT_ERROR
+        }
+    }
 }
 
 fn save_hash(archive: &Path, target: &Target) {
@@ -308,11 +427,16 @@ fn save_hash(archive: &Path, target: &Target) {
 
 fn resume_point(cli: &Cli, cached: Option<&State>, signature: &str) -> Option<Resume> {
     let st = cached.filter(|_| !cli.restart)?;
-    if !cli.resume {
-        if st.attack_signature != signature {
+    if st.attack_signature != signature {
+        if cli.resume {
+            // same keyspace from the state; only the file-header assumption (--false-extensions) differs
+            warn!("The saved state was made with a different --false-extensions setting - starting over.");
+        } else {
             info!("The saved state is for different settings - starting over.");
-            return None;
         }
+        return None;
+    }
+    if !cli.resume {
         info!("Found a saved state for these settings - resuming (--restart = start over).");
     }
     info!("Resuming from: length {}, position {}", st.position.len, log::num(st.position.idx));
@@ -320,7 +444,7 @@ fn resume_point(cli: &Cli, cached: Option<&State>, signature: &str) -> Option<Re
 }
 
 /// Runs the attack; returns the outcome and the size of the keyspace.
-fn launch(kind: &Kind, plan: &Plan, stop: Arc<AtomicBool>, resume: Option<Resume>) -> Result<(Outcome, u128), String> {
+fn launch(kind: &Kind, plan: &Plan, ctl: &Control, resume: Option<Resume>) -> Result<(Outcome, u128), String> {
     match &plan.attack {
         Attack::Dictionary(path) => {
             if plan.gpu {
@@ -335,7 +459,7 @@ fn launch(kind: &Kind, plan: &Plan, stop: Arc<AtomicBool>, resume: Option<Resume
                 log::num(dict.total())
             );
             info!("CPU mode    : {} threads", plan.threads);
-            Ok((cpu::run_dict(kind, &dict, plan.threads, stop, resume), dict.total()))
+            Ok((cpu::run_dict(kind, &dict, plan.threads, ctl, resume), dict.total()))
         }
         Attack::Mask(mask) => {
             info!(
@@ -350,13 +474,13 @@ fn launch(kind: &Kind, plan: &Plan, stop: Arc<AtomicBool>, resume: Option<Resume
                 warn!("GPU mode does not support this archive ({reason}) - using the CPU");
             }
             let outcome = if plan.gpu && gpu_reason.is_none() {
-                gpu::run_mask(kind, mask, stop, resume).map_err(|e| format!("GPU: {e}\nTry --cpu (works without an OpenCL driver)."))?
+                gpu::run_mask(kind, mask, ctl, resume).map_err(|e| format!("GPU: {e}\nTry --cpu (works without an OpenCL driver)."))?
             } else {
                 info!("CPU mode    : {} threads", plan.threads);
                 if matches!(kind, Kind::Rar3Hp { .. } | Kind::Rar3File { .. }) {
                     info!("Note: RAR 3.x/4.x has a slow KDF (SHA-1 x 262 144). With longer passwords this will take a while.");
                 }
-                cpu::run_mask(kind, mask, plan.threads, stop, resume)
+                cpu::run_mask(kind, mask, plan.threads, ctl, resume)
             };
             Ok((outcome, mask.total()))
         }

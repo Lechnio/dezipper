@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Author: Lechnio (https://github.com/Lechnio) -->
+  <!-- dezipper at 16-32 px: the same picture without text, bytes as squares -->
+  <path d="M3 9a2 2 0 0 1 2-2h7l2 2h13a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#D9951F"/>
+  <rect x="2" y="12" width="28" height="18" rx="2" fill="#F6BE3A"/>
+  <path d="M11 12 L16 22 L21 12 Z" fill="#1C2130"/>
+  <path d="M11 12 L16 22 M21 12 L16 22" stroke="#9AA2AD" stroke-width="1.6"/>
+  <path d="M14.5 20.6 H17.5 C18.4 20.6 18.9 21.3 18.9 22.1 C18.9 23 18.3 23.8 17.6 24.4 C17.2 24.8 16.8 24.9 16 24.9
+           C15.2 24.9 14.8 24.8 14.4 24.4 C13.7 23.8 13.1 23 13.1 22.1 C13.1 21.3 13.6 20.6 14.5 20.6 Z"
+        fill="#D5DAE1" stroke="#4E5662" stroke-width="0.7"/>
+  <path d="M15 24 H17 L18.3 29.4 H13.7 Z M16 27.9 a0.8 0.8 0 1 0 0.01 0 Z" fill="#C3C9D2" fill-rule="evenodd" stroke="#4E5662" stroke-width="0.6" stroke-linejoin="round"/>
+  <rect x="15.3" y="20.2" width="1.4" height="5.6" rx="0.6" fill="#9AA2AD" stroke="#4E5662" stroke-width="0.4"/>
+  <g fill="#3CF08F">
+    <rect x="14.5" y="13" width="3" height="3" rx="0.6"/>
+    <rect x="11" y="7" width="3" height="3" rx="0.6"/>
+    <rect x="18" y="5" width="3" height="3" rx="0.6"/>
+    <rect x="14.5" y="1.5" width="3" height="3" rx="0.6" opacity="0.7"/>
+  </g>
+</svg>

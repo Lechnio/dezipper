@@ -1,22 +1,32 @@
 [package]
-name = "archpass"
+name = "dezipper"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 aes = "0.8"
+bzip2 = "0.6"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 ctrlc = "3"
 flate2 = "1"
 hmac = "0.12"
+lzma-rs = "0.3.0"
 opencl3 = "0.12"
 pbkdf2 = "0.12"
+ppmd-rust = "1.6.0"
 sha1 = { version = "0.10", features = ["compress"] }
 sha2 = { version = "0.10", features = ["compress"] }
+
+[build-dependencies]
+embed-resource = "3"
+toml = "1.2.3"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[dev-dependencies]
+toml = "1.2.3"

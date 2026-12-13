@@ -9,9 +9,7 @@
 
 use crate::archive::Kind;
 use crate::candidates::Mask;
-use crate::state::Outcome;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use crate::state::{Control, Outcome};
 use std::time::Instant;
 
 /// Uppercase only, so the targets' lowercase password is never hit and every
@@ -42,6 +40,20 @@ fn rate(min_seconds: f64, mut attack: impl FnMut(&Mask) -> Outcome) -> f64 {
     }
 }
 
+/// `every_format` with the archivers' default key-derivation costs (the
+/// tests use cheaper ones to stay fast).
+fn realistic_formats() -> Vec<(&'static str, Kind)> {
+    every_format()
+        .into_iter()
+        .map(|(name, kind)| match name {
+            "rar5" => ("rar5-kdf15", targets::rar5_kdf(15)),
+            "7z" => ("7z-kdf19", targets::sevenzip(19)),
+            "zipcrypto-store" => ("zipcrypto-store1k", targets::zip_crypto_sized(false, 1024)),
+            _ => (name, kind),
+        })
+        .collect()
+}
+
 /// Writes the benchmark targets as hashcat hashes into `$HASH_OUT/<name>.hash`
 /// (with the hashcat mode in the first line's file name), for comparisons.
 #[test]
@@ -49,19 +61,18 @@ fn rate(min_seconds: f64, mut attack: impl FnMut(&Mask) -> Outcome) -> f64 {
 fn export_hashcat_hashes() {
     use crate::archive::hex;
     let dir = std::path::PathBuf::from(std::env::var("HASH_OUT").expect("HASH_OUT"));
-    let mut formats = every_format();
-    formats[0] = ("rar5-kdf15", targets::rar5_kdf(15));
-    for (name, kind) in formats {
+    for (name, kind) in realistic_formats() {
         let (mode, hash) = match &kind {
             Kind::Rar5 { salt, kdf, check } => (13000, format!("$rar5$16${}${kdf}${}$8${}", hex(salt), hex(&[0; 16]), hex(check))),
             Kind::Rar3Hp { salt, enc } => (12500, format!("$RAR3$*0*{}*{}", hex(salt), hex(enc))),
-            Kind::Rar3File { salt, data, crc, unp_size } => {
+            Kind::Rar3File { salt, data, crc, unp_size, .. } => {
                 (23700, format!("$RAR3$*1*{}*{}*{}*{unp_size}*1*{}*30", hex(salt), hex(&crc.to_le_bytes()), data.len(), hex(data)))
             }
             Kind::ZipAes { salt, klen, verifier, enc, auth } => {
                 let strength = klen / 8 - 1;
                 (13600, format!("$zip2$*0*{strength}*0*{}*{}*{:x}*{}*{}*$/zip2$", hex(salt), hex(verifier), enc.len(), hex(enc), hex(auth)))
             }
+            Kind::SevenZip(sz) => (11600, sz.hash().unwrap()),
             Kind::ZipCrypto { .. } => continue,
         };
         std::fs::write(dir.join(format!("{name}.{mode}.hash")), hash + "\n").unwrap();
@@ -76,13 +87,12 @@ fn bench_all() {
     let only = std::env::var("BENCH_ONLY").unwrap_or_default();
     let skip_cpu = std::env::var("BENCH_GPU_ONLY").is_ok();
     let gpu_seconds = std::env::var("BENCH_GPU_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
-    let mut formats = every_format();
-    formats[0] = ("rar5-kdf15", targets::rar5_kdf(15));
     println!("{:<16} {:>16} {:>16}", "format", "CPU H/s", "GPU H/s");
-    for (name, kind) in formats.into_iter().filter(|(n, _)| n.contains(&only)) {
-        let cpu = if skip_cpu { 0.0 } else { rate(3.0, |m| crate::cpu::run_mask(&kind, m, threads, Arc::new(AtomicBool::new(false)), None)) };
+    for (name, kind) in realistic_formats().into_iter().filter(|(n, _)| n.contains(&only)) {
+        let ctl = Control::default();
+        let cpu = if skip_cpu { 0.0 } else { rate(3.0, |m| crate::cpu::run_mask(&kind, m, threads, &ctl, None)) };
         let gpu = match crate::gpu::unsupported_reason(&kind, &bench_mask(1)) {
-            None => format!("{:.0}", rate(gpu_seconds, |m| crate::gpu::run_mask(&kind, m, Arc::new(AtomicBool::new(false)), None).expect("GPU"))),
+            None => format!("{:.0}", rate(gpu_seconds, |m| crate::gpu::run_mask(&kind, m, &ctl, None).expect("GPU"))),
             Some(_) => "-".into(),
         };
         println!("BENCH {name:<16} {cpu:>16.0} {gpu:>16}");
@@ -128,6 +138,43 @@ mod targets {
         Kind::ZipAes { salt, klen, verifier: [dk[2 * klen], dk[2 * klen + 1]], enc, auth }
     }
 
+    /// A 7z block stored (Copy) behind AES-256-CBC, key derived with a plain
+    /// SHA-256 loop rather than kdf.rs. `cycles` = 2^cycles KDF rounds.
+    pub fn sevenzip(cycles: u8) -> Kind {
+        use sha2::Digest;
+        let plain = b"7-Zip test data, not compressed".to_vec();
+        let mut h = sha2::Sha256::new();
+        let utf16: Vec<u8> = PASSWORD.iter().flat_map(|&c| [c, 0]).collect();
+        for i in 0..1u64 << cycles {
+            h.update(&utf16);
+            h.update(i.to_le_bytes());
+        }
+        let key: [u8; 32] = h.finalize().into();
+        let iv = [9u8; 16];
+        let mut padded = plain.clone();
+        padded.resize(plain.len().div_ceil(16) * 16, 0);
+        let cipher = aes::Aes256::new(&key.into());
+        let (mut prev, mut data) = (iv, vec![]);
+        for chunk in padded.as_chunks::<16>().0 {
+            let mut block = aes::Block::from(*chunk);
+            block.iter_mut().zip(prev).for_each(|(b, p)| *b ^= p);
+            cipher.encrypt_block(&mut block);
+            prev = block.into();
+            data.extend_from_slice(&block);
+        }
+        Kind::SevenZip(Box::new(crate::sevenzip::SevenZip {
+            cycles,
+            salt: vec![],
+            iv,
+            data,
+            aes_out: plain.len() as u64,
+            codec: crate::sevenzip::Codec::Copy,
+            decoded: plain.len() as u64,
+            crc: Some(crc32fast::hash(&plain)),
+            crc_len: plain.len() as u64,
+        }))
+    }
+
     /// A stored 4000-byte file, AES-128-CBC with the RAR 3.x key and IV.
     pub fn rar3_file() -> Kind {
         let salt = [2u8; 8];
@@ -146,7 +193,7 @@ mod targets {
             prev = block.into();
             data.extend_from_slice(&block);
         }
-        Kind::Rar3File { salt, data, crc, unp_size: plain.len() as u64 }
+        Kind::Rar3File { salt, data, crc, unp_size: plain.len() as u64, known_start: vec![] }
     }
 
     pub fn rar3_hp() -> Kind {
@@ -199,7 +246,8 @@ mod targets {
             })
             .collect();
         let method = if deflate { 8 } else { 0 };
-        Kind::ZipCrypto { files: vec![ZcFile { data, check_byte: (crc >> 24) as u8, crc, method, unp_size: plain.len() as u64 }] }
+        let file = ZcFile { data, check_byte: (crc >> 24) as u8, crc, method, unp_size: plain.len() as u64, known_start: vec![] };
+        Kind::ZipCrypto { files: vec![file] }
     }
 
     fn crc_byte(crc: u32, c: u8) -> u32 {
@@ -213,12 +261,56 @@ fn small_mask() -> Mask {
     Mask { charset: b"abcd".to_vec(), min: 1, max: 4 }
 }
 
+/// A stored ZipCrypto file whose first bytes are given as known.
+fn with_known_start(start: &[u8]) -> Kind {
+    let mut kind = targets::zip_crypto_sized(false, 1024);
+    if let Kind::ZipCrypto { files } = &mut kind {
+        files[0].known_start = start.to_vec();
+    }
+    kind
+}
+
+/// The first bytes of `targets::zip_crypto_sized`'s content.
+fn synthetic_start() -> Vec<u8> {
+    (0..8u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 & 0x3f).collect()
+}
+
+#[test]
+fn known_start_on_cpu() {
+    let ctl = Control::default();
+    let run = |kind: &Kind| crate::cpu::run_mask(kind, &small_mask(), 4, &ctl, None);
+    assert_found(run(&with_known_start(&synthetic_start())), &ctl);
+    assert!(matches!(run(&with_known_start(b"%PDF-")), Outcome::Exhausted));
+    assert_eq!(ctl.possible.take().1, 0, "a wrong header must reject the password");
+
+    // RAR 3.x stored file: its content starts 00 07 0E 15 (see targets::rar3_file)
+    for (start, found) in [(vec![0u8, 7, 14, 21], true), (b"%PDF-".to_vec(), false)] {
+        let mut kind = targets::rar3_file();
+        if let Kind::Rar3File { known_start, .. } = &mut kind {
+            *known_start = start;
+        }
+        let tiny = Mask { charset: b"abcd".to_vec(), min: 4, max: 4 };
+        let out = crate::cpu::run_mask(&kind, &tiny, 4, &ctl, None);
+        assert_eq!(matches!(out, Outcome::Found(_)), found);
+    }
+}
+
+#[test]
+#[ignore]
+fn known_start_on_gpu() {
+    let ctl = Control::default();
+    let run = |kind: &Kind| crate::gpu::run_mask(kind, &small_mask(), &ctl, None).expect("GPU");
+    assert_found(run(&with_known_start(&synthetic_start())), &ctl);
+    assert!(matches!(run(&with_known_start(b"%PDF-")), Outcome::Exhausted));
+    assert_eq!(ctl.possible.take().1, 0, "a wrong header must reject the password");
+}
+
 /// Found outright, or (for a CRC-only match) among the possible passwords.
-fn assert_found(out: Outcome) {
+fn assert_found(out: Outcome, ctl: &Control) {
     match out {
         Outcome::Found(pw) => assert_eq!(pw.as_bytes(), PASSWORD),
         Outcome::Exhausted => {
-            let possible = crate::check::take_possible();
+            let (possible, _) = ctl.possible.take();
             assert!(possible.iter().any(|p| p.as_bytes() == PASSWORD), "password not among {possible:?}");
         }
         Outcome::Stopped(_) => panic!("stopped"),
@@ -236,14 +328,16 @@ fn every_format() -> Vec<(&'static str, Kind)> {
         ("zipcrypto-store", targets::zip_crypto(false)),
         ("zipcrypto-store64k", targets::zip_crypto_sized(false, 64 * 1024)),
         ("zipcrypto-defl", targets::zip_crypto(true)),
+        ("7z", targets::sevenzip(10)),
     ]
 }
 
 #[test]
 fn cpu_finds_every_format() {
     for (name, kind) in every_format() {
+        let ctl = Control::default();
         assert!(crate::check::check(&kind, PASSWORD), "{name}");
-        assert_found(crate::cpu::run_mask(&kind, &small_mask(), 4, Arc::new(AtomicBool::new(false)), None));
+        assert_found(crate::cpu::run_mask(&kind, &small_mask(), 4, &ctl, None), &ctl);
     }
 }
 
@@ -260,6 +354,7 @@ fn hashcat_example_hashes_verify() {
         // written in the hash as its little-endian bytes
         crc: u32::from_le_bytes(unhex("49b0a846").try_into().unwrap()),
         unp_size: 14,
+        known_start: vec![],
     };
     let rar5 = Kind::Rar5 {
         salt: unhex("38466361001011015181344360681307").try_into().unwrap(),
@@ -277,7 +372,19 @@ fn hashcat_example_hashes_verify() {
         enc: vec![],
         auth: unhex("36b85538918416712640").try_into().unwrap(),
     };
-    for kind in [rar3_file, rar5, rar3_hp, zip_aes] {
+    // $7z$0$14$0$$11$33363437353138333138300000000000$2365089182$16$12$d00321533b483f54a523f624a5f63269
+    let sevenzip = Kind::SevenZip(Box::new(crate::sevenzip::SevenZip {
+        cycles: 14,
+        salt: vec![],
+        iv: unhex("33363437353138333138300000000000").try_into().unwrap(),
+        data: unhex("d00321533b483f54a523f624a5f63269"),
+        aes_out: 12,
+        codec: crate::sevenzip::Codec::Copy,
+        decoded: 12,
+        crc: Some(2365089182),
+        crc_len: 12,
+    }));
+    for kind in [rar3_file, rar5, rar3_hp, zip_aes, sevenzip] {
         assert!(crate::check::check(&kind, b"hashcat"));
         assert!(!crate::check::check(&kind, b"hashcaT"));
     }
@@ -286,7 +393,8 @@ fn hashcat_example_hashes_verify() {
 #[test]
 fn cpu_finds_with_dictionary() {
     let dict = crate::candidates::Dict { words: vec![b"x".to_vec(), b"abcd".to_vec()], rules: crate::candidates::default_rules() };
-    assert_found(crate::cpu::run_dict(&targets::zip_aes(32), &dict, 4, Arc::new(AtomicBool::new(false)), None));
+    let ctl = Control::default();
+    assert_found(crate::cpu::run_dict(&targets::zip_aes(32), &dict, 4, &ctl, None), &ctl);
 }
 
 #[test]
@@ -294,7 +402,8 @@ fn cpu_finds_with_dictionary() {
 fn gpu_finds() {
     for (_, kind) in every_format() {
         if crate::gpu::unsupported_reason(&kind, &small_mask()).is_none() {
-            assert_found(crate::gpu::run_mask(&kind, &small_mask(), Arc::new(AtomicBool::new(false)), None).expect("GPU"));
+            let ctl = Control::default();
+            assert_found(crate::gpu::run_mask(&kind, &small_mask(), &ctl, None).expect("GPU"), &ctl);
         }
     }
 }
@@ -303,7 +412,8 @@ fn gpu_finds() {
 #[ignore]
 fn gpu_finds_on_two_devices() {
     for kind in [targets::rar5(), targets::rar3_hp(), targets::zip_crypto(true)] {
-        assert_found(crate::gpu::tests::run_on_two_contexts(&kind, &small_mask()).expect("GPU"));
+        let ctl = Control::default();
+        assert_found(crate::gpu::tests::run_on_two_contexts(&kind, &small_mask(), &ctl).expect("GPU"), &ctl);
     }
 }
 

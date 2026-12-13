@@ -1,0 +1,210 @@
+# File types dezipper recognises inside encrypted archives, by file extension.
+#
+# For a file stored without compression, bytes that every file of the type
+# contains are known plaintext:
+#   header  the magic bytes at the start of the file. Recognises the type and
+#           rejects wrong passwords early (unless --false-extensions is given).
+#   known   any further bytes every such file has, anywhere in the file.
+#           Together with the header they feed the ZipCrypto known-plaintext
+#           attack, which decrypts an archive without its password.
+#
+# This file is compiled into dezipper.exe at build time (build.rs); nothing
+# else needs to change to add a type or more known bytes. A mistake here fails
+# the build with a message saying what is wrong.
+#
+#   [[signature]]
+#   name       = "Readable name"                shown in the analysis
+#   extensions = ["ext", "ext2"]                lowercase, without the dot, each used once
+#   header     = { hex = "89 50 4E 47" }        or { text = "RIFF" } for plain ASCII
+#   known      = [                              optional
+#       { offset = 8, text = "AVI LIST" },      bytes at an offset from the start
+#       { offset = -12, hex = "AE 42 60 82" },  a negative offset counts from the end
+#   ]
+#
+# Only list bytes that EVERY file of the type has: what the format's
+# specification requires, not what is merely common (a version number, a
+# size, a typical next chunk). One wrong byte makes dezipper miss the right
+# password whenever a file differs.
+#
+# The ZipCrypto attack needs 12 known bytes, 8 of them in a row; the byte right
+# before the file (ZipCrypto's check byte) counts as known too. build.rs works
+# this out for every entry, so adding `known` bytes is all it takes to make a
+# type usable for the attack.
+
+[[signature]]
+name = "PNG image"
+extensions = ["png"]
+header = { hex = "89 50 4E 47 0D 0A 1A 0A" }
+known = [
+    # the IHDR chunk, which must come first: its length (13) and type
+    { offset = 8, hex = "00 00 00 0D 49 48 44 52" },
+    # the empty IEND chunk, which must come last: length 0, type, CRC
+    { offset = -12, hex = "00 00 00 00 49 45 4E 44 AE 42 60 82" },
+]
+
+[[signature]]
+name = "SQLite database"
+extensions = ["sqlite", "sqlite3", "db3"]
+# "SQLite format 3" and a NUL byte
+header = { hex = "53 51 4C 69 74 65 20 66 6F 72 6D 61 74 20 33 00" }
+
+[[signature]]
+name = "Microsoft compound file (old Office, MSI, Outlook message)"
+extensions = ["doc", "dot", "xls", "xlt", "ppt", "pot", "msi", "msg", "vsd"]
+header = { hex = "D0 CF 11 E0 A1 B1 1A E1" }
+known = [
+    # the header CLSID, which must be all zeros
+    { offset = 8, hex = "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00" },
+    # byte order mark: must be FFFE (little-endian)
+    { offset = 28, hex = "FE FF" },
+    # mini sector shift: must be 6; then 6 reserved bytes that must be zero
+    { offset = 32, hex = "06 00 00 00 00 00 00 00" },
+]
+
+[[signature]]
+name = "Windows Media (ASF)"
+extensions = ["wmv", "wma", "asf"]
+# the GUID of the ASF Header Object, which must come first
+header = { hex = "30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C" }
+
+[[signature]]
+name = "Windows shortcut"
+extensions = ["lnk"]
+# header size 0x4C
+header = { hex = "4C 00 00 00" }
+# the shell link CLSID 00021401-0000-0000-C000-000000000046
+known = [{ offset = 4, hex = "01 14 02 00 00 00 00 00 C0 00 00 00 00 00 00 46" }]
+
+[[signature]]
+name = "Photoshop image"
+extensions = ["psd"]
+header = { text = "8BPS" }
+# version 1 (PSB files, with version 2, are .psb), then 6 bytes that must be zero
+known = [{ offset = 4, hex = "00 01 00 00 00 00 00 00" }]
+
+[[signature]]
+name = "Microsoft cabinet"
+extensions = ["cab"]
+header = { text = "MSCF" }
+known = [
+    # three reserved fields that must be zero, then the format version 1.3 (minor, major)
+    { offset = 4, hex = "00 00 00 00" },
+    { offset = 12, hex = "00 00 00 00" },
+    { offset = 20, hex = "00 00 00 00 03 01" },
+]
+
+[[signature]]
+name = "AVI video"
+extensions = ["avi"]
+header = { text = "RIFF" }
+known = [
+    # after the 4-byte RIFF size: the form type and the 'hdrl' list, which must come first
+    { offset = 8, text = "AVI LIST" },
+    # after the list size: its type and its first chunk, the main AVI header
+    { offset = 20, text = "hdrlavih" },
+]
+
+[[signature]]
+name = "Ogg media"
+extensions = ["ogg", "oga", "ogv", "opus"]
+header = { text = "OggS" }
+known = [
+    # stream structure version 0
+    { offset = 4, hex = "00" },
+    # the first page holds only headers: its granule position is 0
+    { offset = 6, hex = "00 00 00 00 00 00 00 00" },
+    # after the serial number: page sequence number 0
+    { offset = 18, hex = "00 00 00 00" },
+]
+
+[[signature]]
+name = "7z archive"
+extensions = ["7z"]
+header = { hex = "37 7A BC AF 27 1C" }
+# the major format version, which is 0
+known = [{ offset = 6, hex = "00" }]
+
+[[signature]]
+name = "XZ archive"
+extensions = ["xz", "txz"]
+header = { hex = "FD 37 7A 58 5A 00" }
+known = [
+    # the first stream flags byte, which must be zero
+    { offset = 6, hex = "00" },
+    # the stream footer's magic "YZ"
+    { offset = -2, text = "YZ" },
+]
+
+[[signature]]
+name = "RAR archive"
+extensions = ["rar"]
+# common to RAR 1.5-4.x and RAR5 (the next bytes differ)
+header = { hex = "52 61 72 21 1A 07" }
+
+[[signature]]
+name = "PDF document"
+extensions = ["pdf"]
+# followed by the version ("1.7", "2.0"...), which varies
+header = { text = "%PDF-" }
+
+[[signature]]
+name = "ZIP-based file"
+extensions = ["zip", "jar", "apk", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub"]
+header = { hex = "50 4B 03 04" }
+
+[[signature]]
+name = "GIF image"
+extensions = ["gif"]
+# "GIF87a" or "GIF89a"
+header = { text = "GIF8" }
+# the trailer byte
+known = [{ offset = -1, hex = "3B" }]
+
+[[signature]]
+name = "FLAC audio"
+extensions = ["flac"]
+header = { text = "fLaC" }
+# after the block flags byte: STREAMINFO, which must come first, is 34 bytes long
+known = [{ offset = 5, hex = "00 00 22" }]
+
+[[signature]]
+name = "MIDI music"
+extensions = ["mid", "midi"]
+header = { text = "MThd" }
+# header length 6, then the format's high byte (formats are 0-2)
+known = [{ offset = 4, hex = "00 00 00 06 00" }]
+
+[[signature]]
+name = "Matroska / WebM video"
+extensions = ["mkv", "webm", "mka"]
+header = { hex = "1A 45 DF A3" }
+
+[[signature]]
+name = "WAV audio"
+extensions = ["wav"]
+header = { text = "RIFF" }
+known = [{ offset = 8, text = "WAVE" }]
+
+[[signature]]
+name = "WebP image"
+extensions = ["webp"]
+header = { text = "RIFF" }
+# form type, then the first chunk: "VP8 ", "VP8L" or "VP8X"
+known = [{ offset = 8, text = "WEBPVP8" }]
+
+[[signature]]
+name = "JPEG image"
+extensions = ["jpg", "jpeg", "jpe", "jfif"]
+# the next byte (the marker type) varies: E0, E1, DB...
+header = { hex = "FF D8 FF" }
+
+[[signature]]
+name = "gzip archive"
+extensions = ["gz", "tgz"]
+# magic and the compression method, which is always deflate (8)
+header = { hex = "1F 8B 08" }
+
+[[signature]]
+name = "bzip2 archive"
+extensions = ["bz2", "tbz2"]
+header = { text = "BZh" }

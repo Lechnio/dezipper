@@ -1,9 +1,9 @@
 # Build output
 /target/
 
-# Files archpass writes next to the archives it analyzes
+# Files dezipper writes next to the archives it analyzes
 *.hash
-*.archpass-resume
+*.dezipper-resume
 
 # Editors and OS
 .vscode/

@@ -136,7 +136,7 @@ pub fn rar3_kdf(password: &[u8], salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
     // hash can run on raw blocks with no buffering in between.
     const CHUNKS_PER_PASS: u32 = 64;
 
-    let mut chunk: Vec<u8> = String::from_utf8_lossy(password).encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut chunk = utf16le(password);
     chunk.extend_from_slice(salt);
     chunk.extend_from_slice(&[0, 0, 0]);
     let chunk_len = chunk.len();
@@ -164,6 +164,49 @@ pub fn rar3_kdf(password: &[u8], salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
         dst.copy_from_slice(&w.to_le_bytes());
     }
     (key, iv)
+}
+
+/// The password as UTF-16LE, which both RAR 3.x and 7-Zip hash.
+pub fn utf16le(password: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(password).encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// 7-Zip AES-256 key: SHA-256 over 2^`cycles` repetitions of
+/// `salt || password (UTF-16LE) || 64-bit counter`.
+pub fn sevenzip_kdf(password: &[u8], salt: &[u8], cycles: u8) -> [u8; 32] {
+    const PASS: u64 = 64;
+    let mut chunk = salt.to_vec();
+    chunk.extend_from_slice(&utf16le(password));
+    if cycles == 0x3F {
+        // "no hashing": the key is salt || password, zero-padded
+        let mut key = [0u8; 32];
+        let n = chunk.len().min(32);
+        key[..n].copy_from_slice(&chunk[..n]);
+        return key;
+    }
+    chunk.extend_from_slice(&[0; 8]);
+    let chunk_len = chunk.len();
+    let rounds = 1u64 << cycles;
+    let mut pass = chunk.repeat(PASS as usize);
+    let mut state = SHA256.initial();
+    let fill = |pass: &mut [u8], first: u64, count: usize| {
+        for (j, c) in pass.chunks_exact_mut(chunk_len).take(count).enumerate() {
+            c[chunk_len - 8..].copy_from_slice(&(first + j as u64).to_le_bytes());
+        }
+    };
+    let whole = rounds / PASS * PASS;
+    for first in (0..whole).step_by(PASS as usize) {
+        fill(&mut pass, first, PASS as usize);
+        for block in pass.as_chunks::<BLOCK>().0 {
+            SHA256.absorb(&mut state, block);
+        }
+    }
+    let rest = (rounds - whole) as usize;
+    fill(&mut pass, whole, rest);
+    let digest = SHA256.finish(state, &pass[..rest * chunk_len], rounds * chunk_len as u64);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&words_to_bytes(&digest));
+    key
 }
 
 #[cfg(test)]
@@ -219,6 +262,20 @@ pub(crate) mod tests {
             for b in 0..4 {
                 assert_eq!(words_to_bytes(&SHA1.pbkdf2_block(pw, &salt[..12], 1000, b + 1)), want[b as usize * 20..][..20]);
             }
+        }
+    }
+
+    #[test]
+    fn sevenzip_kdf_matches_reference() {
+        for (pw, salt, cycles) in [(&b"a"[..], &b""[..], 6u8), (b"dcba", b"", 10), (b"zazolc", b"0123456789abcdef", 7), (b"x", b"", 3)] {
+            let mut h = sha2::Sha256::new();
+            let mut chunk = salt.to_vec();
+            chunk.extend_from_slice(&utf16le(pw));
+            for i in 0..1u64 << cycles {
+                h.update(&chunk);
+                h.update(i.to_le_bytes());
+            }
+            assert_eq!(sevenzip_kdf(pw, salt, cycles).to_vec(), h.finalize().to_vec(), "{cycles}");
         }
     }
 

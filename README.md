@@ -1,20 +1,38 @@
-# archpass
+# dezipper
+
+<p align="center">
+  <img src="assets/icon.png" width="160" alt="dezipper icon: a folder with its zipper open and bytes spilling out"/>
+</p>
+
+<p align="center">
+  <b>Password recovery for encrypted RAR, ZIP and 7z archives, accelerated on the GPU.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Lechnio/dezipper/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lechnio/dezipper/build.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=build" alt="Build"/></a>
+  <a href="https://github.com/Lechnio/dezipper/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lechnio/dezipper/tests.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=tests" alt="Tests"/></a>
+  <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0wIDBoMTF2MTFIMHptMTMgMGgxMXYxMUgxM3pNMCAxM2gxMXYxMUgwem0xMyAwaDExdjExSDEzeiIvPjwvc3ZnPg==" alt="Windows x64"/>
+  <img src="https://img.shields.io/badge/OpenCL-GPU%20accelerated-ED1C24?style=flat-square&logo=khronosgroup&logoColor=white" alt="OpenCL GPU accelerated"/>
+  <img src="https://img.shields.io/badge/Rust-2024-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"/>
+  <img src="https://img.shields.io/badge/RAR%20%7C%20ZIP%20%7C%207z-supported-4C9A2A?style=flat-square" alt="RAR, ZIP and 7z"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-A42E2B?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0"/></a>
+</p>
 
 <p align="center">
   <a href="https://buymeacoffee.com/Lechnio"><img src="https://img.shields.io/badge/Support%20my%20work-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Support my work"/></a>
 </p>
 
-A single executable (`archpass.exe`) for analyzing and recovering the password
-of RAR or ZIP archive. There is nothing to install: it does not need
+A single executable (`dezipper.exe`) for analyzing and recovering the password
+of a RAR, ZIP or 7z archive. There is nothing to install: it does not need
 WinRAR, 7-Zip, hashcat or John. It computes on the CPU (all threads) or on the
 GPU (OpenCL, driver loaded dynamically).
 
 ```powershell
-PS X:\archpass\target\release> .\archpass.exe --gpu --max 8 -nl .\test-archive.zip
+PS X:\dezipper\target\release> .\dezipper.exe --gpu --max 8 -nl .\test-archive.zip
 22:34:21 [INFO] Archive     : .\test-archive.zip (537 798 B)
 22:34:21 [INFO] Format      : ZIP
 22:34:21 [INFO] Encryption  : ZipCrypto (traditional PKWARE encryption, weak)
-22:34:21 [INFO]   Test file   : archpass.exe (537640 B packed, 1200128 B), encrypted files: 1
+22:34:21 [INFO]   Test file   : dezipper.exe (537640 B packed, 1200128 B), encrypted files: 1
 22:34:21 [INFO]   Compression : method 8 (deflate)
 22:34:21 [INFO]   CRC32       : a4445b81
 22:34:21 [INFO]   Check bytes : a4 (from 1 files)
@@ -46,9 +64,18 @@ PS X:\archpass\target\release> .\archpass.exe --gpu --max 8 -nl .\test-archive.z
 | RAR5 (WinRAR 5+) | AES-256, PBKDF2-SHA256 | ✅ (`-m 13000`) | ✅ | ✅ |
 | RAR 3.x/4.x `-hp` | AES-128, SHA-1 ×262144 | ✅ (`-m 12500`) | ✅ | ✅ (ASCII character sets) |
 | RAR 3.x/4.x files (stored) | AES-128 | ✅ (`-m 23700`) | ✅ | ✅ (ASCII character sets) |
-| RAR 3.x/4.x files (compressed) | AES-128 | ✅ (`-m 23800`) | no (hash only) | no |
+| RAR 3.x/4.x files (compressed) | AES-128 | ✅ (`-m 23800`) | ❌ (hash only) | ❌ |
 | ZIP ZipCrypto | PKWARE (weak) | ✅ (`-m 17200` deflate, `-m 17210` stored) | ✅ | ✅ (stored and deflated files) |
 | ZIP WinZip AES | AES-128/192/256 | ✅ (`-m 13600`) | ✅ | ✅ |
+| 7z (7-Zip) | AES-256, SHA-256 ×2^19 | ✅ (`-m 11600`) | ✅ | ✅ (ASCII character sets) |
+
+For 7z, files compressed with LZMA, LZMA2, PPMd, BZip2, Deflate or stored are
+supported, and so are archives with encrypted file names (`-mhe`). hashcat 8.1.0
+rejects 7z hashes of PPMd and BZip2 data, but dezipper cracks them itself. When 7-Zip also put a
+filter such as BCJ (used for executables) behind the compression, a match can
+only be checked by an exact unpack: it is reported as a *possible password*.
+`.tar.gz` and `.tgz` have no password at all; an "encrypted tar.gz" is always
+wrapped in something else (GnuPG, OpenSSL, age, or a ZIP/7z with a password).
 
 The extracted hash is compatible with the **hashcat / John the Ripper** format
 and is saved next to the archive as `<archive>.hash`, so it can be moved to a
@@ -59,70 +86,34 @@ John the Ripper recognizes the format by itself.
 ## Usage
 
 ```powershell
-PS X:\archpass>archpass --help
-Analyze and brute-force the password of RAR or ZIP archive
-
-Usage: archpass [OPTIONS] <ARCHIVE>
-
-Arguments:
-  <ARCHIVE>  Path to the .rar / .zip archive
-
-Options:
-  -n, --numbers          Digits 0-9
-  -l, --lower            Lowercase letters a-z [alias: --small]
-  -u, --upper            Uppercase letters A-Z [alias: --big]
-  -s, --symbols          The remaining printable ASCII characters (space and symbols) [alias: --other]
-  -a, --all              Shorthand for -n -l -u -s (all ASCII characters)
-  -c, --charset <CHARS>  Custom character set (instead of the flags above)
-      --min <MIN>        Minimum password length [default: 1]
-      --max <MAX>        Maximum password length [default: 8] [alias: --size]
-  -w, --wordlist <FILE>  Dictionary attack with rules (file: one word per line) instead of a mask
-      --cpu              Compute on the CPU, all threads (default)
-      --gpu              Compute on the GPU via OpenCL
-      --threads <N>      Number of CPU threads (default: all)
-      --resume           Resume an interrupted run for this archive (flags loaded from the cache)
-      --restart          Ignore the saved state and start over
-      --hash             Only detect the encryption and show the hash, do not crack
-  -h, --help             Print help
-  -V, --version          Print version
+dezipper backup.zip --hash                  # only show the encryption and the hash
+dezipper photos.rar -n --max 6              # digits, up to 6 characters
+dezipper notes.7z -l -n --max 8 --gpu       # lowercase letters and digits on the GPU
+dezipper secret.zip -a --min 4 --max 6      # every printable ASCII character, 4 to 6 long
+dezipper docs.rar -w passwords.txt          # dictionary attack with rules
+dezipper photos.rar --resume                # continue after Ctrl+C
+dezipper old.zip --known-file report.pdf    # ZipCrypto: decrypt with one known file
 ```
 
-Character sets for the mask attack (can be combined):
+Run `dezipper --help` for every option.
 
-| flag | meaning |
-|---|---|
-| `-n`, `--numbers` | digits `0-9` |
-| `-l`, `--lower` | lowercase letters `a-z` |
-| `-u`, `--upper` | uppercase letters `A-Z` |
-| `-s`, `--symbols` | space and ASCII symbols |
-| `-a`, `--all` | all of the above |
-| `-c "CHARS"` | custom character set |
+## Compared with hashcat
 
-Other options:
+[hashcat](https://github.com/hashcat/hashcat) **8.1.0** against dezipper on the
+same RTX 4070 Ti SUPER, both through OpenCL:
 
-```
-
-## Interrupting and resuming
-
-Pressing **Ctrl+C** prints a message, finishes the current batch and saves the
-state next to the archive as `<archive>.archpass-resume`. The file stores the
-flags used (character set / dictionary, length range, device) and the position
-the search had reached.
-
-```powershell
-# you start a long crack, then interrupt it with Ctrl+C after a while
-archpass archive.rar -a --max 8 --gpu
-
-# you resume from exactly that point - no need to repeat the flags
-archpass archive.rar --resume
-```
-
-- Running with the **same** flags automatically detects the saved state and
-  resumes (no `--resume` needed). `--restart` forces a fresh start.
-- Resuming never skips a password. The saved position is exact, because every
-  batch that was started is finished before saving. Switching devices between runs
-  may repeat at most one batch.
-- Once the password is found or the range is exhausted, the state file is deleted.
+| Format (hashcat mode) | dezipper | hashcat 8.1.0 | dezipper vs hashcat |
+|---|---|---|---|
+| RAR5, KDF 2^15 (`-m 13000`) | 134 k H/s | 124 k H/s | 1.1× |
+| RAR 3.x `-hp` (`-m 12500`) | 159 k H/s | 139 k H/s | 1.1× |
+| RAR 3.x stored 4 KB file (`-m 23700`) | 161 k H/s | 117 k H/s | 1.4× |
+| ZIP AES-128 (`-m 13600`) | 10.9 M H/s | 10.0 M H/s | 1.1× |
+| ZIP AES-192 (`-m 13600`) | 10.9 M H/s | 9.9 M H/s | 1.1× |
+| ZIP AES-256 (`-m 13600`) | 10.9 M H/s | 7.0 M H/s | 1.6× |
+| ZipCrypto deflate, 64 KB file (`-m 17200`) | 38.0 G H/s | 15.6 G H/s | 2.4× |
+| ZipCrypto stored, 1 KB file (`-m 17210`) | 26.5 G H/s | 2.1 G H/s | 13× |
+| ZipCrypto stored, 64 KB file (`-m 17210`) | 624 M H/s | 27.7 M H/s | 23× |
+| 7z, encrypted header (`-m 11600`) | 41.4 k H/s | 40.9 k H/s | 1.0× |
 
 ## Performance (RTX 4070 Ti SUPER / Ryzen 7 5800X)
 
@@ -131,64 +122,26 @@ archpass archive.rar --resume
 | RAR5 (KDF 2^15) | ~6 200 H/s | ~133 000 H/s |
 | RAR 3.x/4.x `-hp` | ~5 800 H/s | ~162 000 H/s |
 | RAR 3.x/4.x file (4 KB, stored) | ~5 600 H/s | ~162 000 H/s |
-| ZIP AES-128/192/256 | ~205 000 H/s | ~10 000 000 H/s |
+| ZIP AES-128/192/256 | ~205 000 H/s | ~10 900 000 H/s |
 | ZipCrypto (deflate) | ~150 000 000 H/s | ~38 000 000 000 H/s |
-| ZipCrypto (stored, 13 B file) | ~155 000 000 H/s | ~52 000 000 000 H/s |
-| ZipCrypto (stored, 64 KB file) | ~8 300 000 H/s | ~630 000 000 H/s |
+| ZipCrypto (stored, 1 KB file) | ~114 000 000 H/s | ~26 000 000 000 H/s |
+| ZipCrypto (stored, 64 KB file) | ~8 200 000 H/s | ~620 000 000 H/s |
+| ZipCrypto (stored, 1 MB file) | ~500 000 H/s | ~38 000 000 H/s |
+| 7z (KDF 2^19) | ~2 800 H/s | ~41 000 H/s |
+
+A stored ZipCrypto file has no cheap early test: every 256th password passes
+the check byte and needs the whole file decrypted for its CRC, so the speed
+falls roughly in proportion to the size of the smallest encrypted file.
 
 Measured with `cargo test --release bench_all -- --ignored --nocapture` on
 synthetic targets for every format, with each GPU run lasting at least 10 s,
 so that start-up (OpenCL context, kernel build) does not lower the result.
 
-### Compared with hashcat
-
-[hashcat](https://github.com/hashcat/hashcat) **8.1.0** against archpass on the
-same RTX 4070 Ti SUPER, both through OpenCL:
-
-| Format (hashcat mode) | archpass | hashcat 8.1.0 | archpass vs hashcat |
-|---|---|---|---|
-| RAR5, KDF 2^15 (`-m 13000`) | 134 k H/s | 124 k H/s | 1.1× |
-| RAR 3.x `-hp` (`-m 12500`) | 159 k H/s | 139 k H/s | 1.1× |
-| RAR 3.x stored 4 KB file (`-m 23700`) | 161 k H/s | 117 k H/s | 1.4× |
-| ZIP AES-128 (`-m 13600`) | 9.9 M H/s | 10.0 M H/s | 1.0× |
-| ZIP AES-192 (`-m 13600`) | 9.6 M H/s | 9.9 M H/s | 1.0× |
-| ZIP AES-256 (`-m 13600`) | 9.5 M H/s | 7.0 M H/s | 1.4× |
-| ZipCrypto deflate, 64 KB file (`-m 17200`) | 38.0 G H/s | 15.6 G H/s | 2.4× |
-| ZipCrypto stored, 1 KB file (`-m 17210`) | 26.5 G H/s | 2.1 G H/s | 13× |
-| ZipCrypto stored, 64 KB file (`-m 17210`) | 624 M H/s | 27.7 M H/s | 23× |
-
-Both programs attacked the same targets (hashes exported by archpass, which
-hashcat cracks too) with the same mask lengths, each run lasting at least 25 s.
-The lead comes from keeping the GPU's warps busy: the expensive final checks are
-batched and shared across a work-group instead of stalling the other threads.
-
-**A stored ZipCrypto file** can only be verified by its check byte and CRC-32,
-about 40 bits. Past roughly 10^12 tries, wrong passwords start to match too, so
-such matches are printed as *possible passwords* and the search goes on; the
-list is shown again at the end. A deflated file is verified by decompressing it
-exactly, so a match there is the password.
-
-RAR5 and ZIP-AES are intentionally slow to crack. The practical reach is short
-passwords, or passwords with a known structure (mask) or close to a dictionary
-word.
-
-The hardware is detected at runtime, so the same `archpass.exe` runs on any
-x86-64 machine:
-
-- On the CPU, SHA-1/SHA-256 use the SHA-NI instructions and AES uses AES-NI
-  whenever the processor has them (checked with CPUID), with a portable
-  fallback otherwise. The key derivations call the hash compression function
-  directly, without the generic HMAC/PBKDF2 overhead.
-- On the GPU, every discrete card is used at once. Each card pulls batches from
-  a shared queue, so a faster card simply takes more of them. An integrated GPU
-  is used only when there is no discrete one. The work-group size is taken from
-  what the driver reports for the kernel.
-
 ## Building
 
 ```powershell
 cargo build --release
-# result: target\release\archpass.exe
+# result: target\release\dezipper.exe
 ```
 
 For GPU operation you only need a graphics card driver with OpenCL support
