@@ -1,12 +1,19 @@
 // Author: Lechnio (https://github.com/Lechnio)
-//! GPU cracking via OpenCL (the driver is loaded at runtime, no SDK needed).
-//! Mask attack on every suitable GPU at once; every GPU hit is confirmed on the CPU.
+//! GPU cracking. Mask attack on every suitable GPU at once; every GPU hit is
+//! confirmed on the CPU. NVIDIA GPUs run on CUDA when it is available and on
+//! OpenCL otherwise; all other GPUs run on OpenCL. Both drivers are loaded at
+//! run time, nothing needs to be installed.
 //!
 //! - `queue`: the keyspace split into batches the devices take in turn
-//! - `worker`: one device: kernel launches and confirming its hits
+//! - `worker`: one device: the batch pipeline and confirming its hits
+//! - `engine`: what the pipeline needs from a GPU API; `opencl`, `cuda` provide it
 //! - `formats`: each format's kernel and arguments
 
+mod cuda;
+mod engine;
 mod formats;
+mod limits;
+mod opencl;
 mod queue;
 mod worker;
 
@@ -14,7 +21,8 @@ use crate::archive::Kind;
 use crate::candidates::Mask;
 use crate::log::Progress;
 use crate::state::{Control, Outcome, Resume};
-use opencl3::device::{CL_DEVICE_TYPE_GPU, Device, get_all_devices};
+use formats::KernelSpec;
+use limits::{KDF_MAX_PW, SEVENZIP_MAX_SALT};
 use queue::WorkQueue;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,11 +32,20 @@ use worker::{Worker, WorkerCtx};
 
 type R<T> = Result<T, String>;
 
-/// The RAR 3.x and 7z kernels keep the per-candidate chunk in local memory, sized for this.
-const KDF_MAX_PW: usize = 16;
-const SEVENZIP_MAX_SALT: usize = 16;
 const ZIP_STORED: u16 = 0;
 const ZIP_DEFLATED: u16 = 8;
+
+/// Which GPU API to use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
+pub enum Api {
+    /// CUDA for NVIDIA GPUs (OpenCL if CUDA is unavailable), OpenCL for the others
+    #[default]
+    Auto,
+    /// CUDA only
+    Cuda,
+    /// OpenCL only
+    Opencl,
+}
 
 /// Why this attack cannot run on the GPU, or `None` if it can.
 pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
@@ -49,31 +66,33 @@ pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
     }
 }
 
-pub fn run_mask(kind: &Kind, mask: &Mask, ctl: &Control, resume: Option<Resume>) -> R<Outcome> {
-    run_on(&select_devices()?, kind, mask, ctl, resume)
+pub fn run_mask(kind: &Kind, mask: &Mask, api: Api, ctl: &Control, resume: Option<Resume>) -> R<Outcome> {
+    run_on(&select_devices(api)?, kind, mask, ctl, resume)
 }
 
 /// Every device pulls batches from one shared queue, so a faster card simply
 /// takes more of them. A device always finishes the batch it took, so after
 /// all of them stop, everything before the queue's cursor has been tested.
-fn run_on(devices: &[Device], kind: &Kind, mask: &Mask, ctl: &Control, resume: Option<Resume>) -> R<Outcome> {
+fn run_on(gpus: &[Gpu], kind: &Kind, mask: &Mask, ctl: &Control, resume: Option<Resume>) -> R<Outcome> {
     let total = mask.total();
     crate::info!("GPU mode: mask attack, {} combinations, length {}-{}", crate::log::num(total), mask.min, mask.max);
 
-    let queue = WorkQueue::new(mask, candidates_per_item(kind, mask), resume);
+    let per_item = candidates_per_item(kind, mask);
+    let queue = WorkQueue::new(mask, per_item, resume);
     let tested = AtomicU64::new(0);
     let found: Mutex<Option<String>> = Mutex::new(None);
     let quit = AtomicBool::new(false);
-    let mut progress = Progress::new(total, queue.skipped);
+    let mut progress = Progress::new(mask.workload(|len| kind.cost_of_length(len)), queue.skipped);
+    let spec = KernelSpec::for_kind(kind);
 
     let wctx = WorkerCtx { kind, mask, queue: &queue, tested: &tested, found: &found, ctl, quit: &quit };
     let results: Vec<R<()>> = thread::scope(|s| {
-        let wctx = &wctx;
-        let workers: Vec<_> = devices
+        let (wctx, spec) = (&wctx, &spec);
+        let workers: Vec<_> = gpus
             .iter()
-            .map(|dev| {
+            .map(|gpu| {
                 s.spawn(move || {
-                    let r = Worker::new(dev, kind, mask).and_then(|mut w| w.run(wctx));
+                    let r = gpu.run(spec, per_item, wctx);
                     if r.is_err() {
                         wctx.quit.store(true, Ordering::Relaxed);
                     }
@@ -98,32 +117,6 @@ fn run_on(devices: &[Device], kind: &Kind, mask: &Mask, ctl: &Control, resume: O
     })
 }
 
-/// All discrete GPUs; an integrated one only when there is nothing else, since it
-/// would mostly compete with the CPU threads that confirm the hits.
-fn select_devices() -> R<Vec<Device>> {
-    let ids = get_all_devices(CL_DEVICE_TYPE_GPU).map_err(|e| format!("OpenCL: {e}"))?;
-    let all: Vec<Device> = ids.iter().map(|&id| Device::new(id)).collect();
-    let score = |d: &Device| d.max_compute_units().unwrap_or(0) as u64 * d.max_clock_frequency().unwrap_or(0) as u64;
-    let discrete: Vec<Device> = all.iter().copied().filter(|d| !d.host_unified_memory().unwrap_or(false)).collect();
-    let chosen = if discrete.is_empty() { all.iter().copied().max_by_key(score).into_iter().collect() } else { discrete };
-    if chosen.is_empty() {
-        return Err("no OpenCL-capable GPU device found".into());
-    }
-    for d in &chosen {
-        crate::info!(
-            "GPU: {} ({}, {} compute units, {} MHz)",
-            d.name().unwrap_or_else(|_| "GPU".into()),
-            d.vendor().unwrap_or_default(),
-            d.max_compute_units().unwrap_or(0),
-            d.max_clock_frequency().unwrap_or(0)
-        );
-    }
-    if all.len() > chosen.len() {
-        crate::info!("Using {} of {} GPU devices (integrated ones are skipped next to discrete ones)", chosen.len(), all.len());
-    }
-    Ok(chosen)
-}
-
 /// The ZipCrypto kernel tries every last character of a prefix itself.
 fn candidates_per_item(kind: &Kind, mask: &Mask) -> u64 {
     match kind {
@@ -132,13 +125,178 @@ fn candidates_per_item(kind: &Kind, mask: &Mask) -> u64 {
     }
 }
 
+/// A GPU and the API that drives it.
+#[derive(Clone)]
+enum Gpu {
+    /// An NVIDIA GPU on CUDA. With the same GPU's OpenCL device (--gpu-api
+    /// auto), a short test picks the faster of the two for the kernel, and
+    /// OpenCL takes over if CUDA fails to start.
+    Cuda { device: cuda::Device, opencl: Option<opencl3::device::Device> },
+    OpenCl(opencl3::device::Device),
+}
+
+impl Gpu {
+    fn describe(&self) -> String {
+        match self {
+            Gpu::Cuda { device, .. } => device.describe(),
+            Gpu::OpenCl(d) => opencl::describe(d),
+        }
+    }
+
+    fn integrated(&self) -> bool {
+        matches!(self, Gpu::OpenCl(d) if opencl::is_integrated(d))
+    }
+
+    fn score(&self) -> u64 {
+        match self {
+            Gpu::OpenCl(d) => d.max_compute_units().unwrap_or(0) as u64 * d.max_clock_frequency().unwrap_or(0) as u64,
+            Gpu::Cuda { .. } => u64::MAX,
+        }
+    }
+
+    /// Opens the GPU with the format's kernel and runs batches until the queue
+    /// is empty or the search ends.
+    fn run(&self, spec: &KernelSpec, per_item: u64, c: &WorkerCtx) -> R<()> {
+        let (max_batch, result_words) = worker::result_layout(spec.returns_keys, per_item);
+        let charset = &c.mask.charset;
+        let open_opencl = |d: &opencl3::device::Device| opencl::OpenClEngine::open(d, spec, charset, result_words);
+        let run = |engine| Worker::new(engine, spec.returns_keys, max_batch).run(c);
+        match self {
+            Gpu::OpenCl(d) => run(open_opencl(d)?),
+            Gpu::Cuda { device, opencl: None } => cuda::CudaEngine::open(device, spec, charset, result_words)
+                .map_err(|e| format!("CUDA: {e}"))
+                .and_then(|engine| Worker::new(engine, spec.returns_keys, max_batch).run(c)),
+            Gpu::Cuda { device, opencl: Some(d) } => match cuda::CudaEngine::open(device, spec, charset, result_words) {
+                Err(e) => {
+                    crate::warn!("CUDA could not start on {} ({e}) - using OpenCL", device.describe());
+                    run(open_opencl(d)?)
+                }
+                Ok(mut on_cuda) => {
+                    let Ok(mut on_opencl) = open_opencl(d) else {
+                        return Worker::new(on_cuda, spec.returns_keys, max_batch).run(c);
+                    };
+                    // Which compiles this kernel better differs by kernel and driver: measure.
+                    let (cuda_faster, ratio) = worker::first_is_faster(&mut on_cuda, &mut on_opencl, c.mask.min.max(1), max_batch)?;
+                    crate::info!(
+                        "Speed test on {}: CUDA {:+.1}% vs OpenCL - using {}",
+                        device.describe(),
+                        100.0 * (ratio - 1.0),
+                        if cuda_faster { "CUDA" } else { "OpenCL" }
+                    );
+                    if cuda_faster {
+                        drop(on_opencl);
+                        Worker::new(on_cuda, spec.returns_keys, max_batch).run(c)
+                    } else {
+                        drop(on_cuda);
+                        run(on_opencl)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// All discrete GPUs; an integrated one only when there is nothing else, since
+/// it would mostly compete with the CPU threads that confirm the hits.
+fn select_devices(api: Api) -> R<Vec<Gpu>> {
+    let all = available_gpus(api)?;
+    let discrete: Vec<Gpu> = all.iter().filter(|g| !g.integrated()).cloned().collect();
+    let chosen = if discrete.is_empty() { all.iter().max_by_key(|g| g.score()).cloned().into_iter().collect() } else { discrete };
+    for g in &chosen {
+        crate::info!("GPU: {}", g.describe());
+    }
+    if all.len() > chosen.len() {
+        crate::info!("Using {} of {} GPU devices (integrated ones are skipped next to discrete ones)", chosen.len(), all.len());
+    }
+    Ok(chosen)
+}
+
+/// Every GPU with the API it will run on.
+fn available_gpus(api: Api) -> R<Vec<Gpu>> {
+    let cl = if api == Api::Cuda { Ok(vec![]) } else { opencl::devices() };
+    let cu = if api == Api::Opencl { Ok(vec![]) } else { cuda::devices() };
+    let gpus = match api {
+        Api::Opencl => cl?.into_iter().map(Gpu::OpenCl).collect(),
+        Api::Cuda => cu
+            .map_err(|e| format!("CUDA cannot be used: {e}. Use --gpu-api auto or opencl."))?
+            .into_iter()
+            .map(|device| Gpu::Cuda { device, opencl: None })
+            .collect(),
+        Api::Auto => {
+            let cl = cl.unwrap_or_default();
+            let any_nvidia_opencl = cl.iter().any(opencl::is_nvidia);
+            let mut cu: Vec<Option<cuda::Device>> = match cu {
+                Ok(devices) => devices.into_iter().map(Some).collect(),
+                Err(e) => {
+                    if any_nvidia_opencl {
+                        crate::info!("CUDA not available ({e}) - NVIDIA GPUs run on OpenCL");
+                    }
+                    vec![]
+                }
+            };
+            let mut gpus: Vec<Gpu> = cl
+                .into_iter()
+                .map(|d| {
+                    let same = opencl::pci_location(&d).and_then(|at| cu.iter_mut().find(|c| c.as_ref().is_some_and(|c| c.pci == at))?.take());
+                    match same {
+                        Some(device) => Gpu::Cuda { device, opencl: Some(d) },
+                        None => Gpu::OpenCl(d),
+                    }
+                })
+                .collect();
+            // NVIDIA GPUs without an OpenCL driver; with one, an unmatched
+            // CUDA device may be a GPU already listed
+            if !any_nvidia_opencl {
+                gpus.extend(cu.into_iter().flatten().map(|device| Gpu::Cuda { device, opencl: None }));
+            }
+            gpus
+        }
+    };
+    if gpus.is_empty() {
+        return Err("no GPU found (neither CUDA nor OpenCL)".into());
+    }
+    Ok(gpus)
+}
+
+/// Whether this API can run on this computer (for the tests).
+#[cfg(test)]
+pub fn available(api: Api) -> bool {
+    available_gpus(api).is_ok()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
+    /// Writes what the OpenCL driver compiled the kernels to (PTX on NVIDIA)
+    /// to $KERNEL_DUMP, for inspecting the generated instructions.
+    #[test]
+    #[ignore]
+    fn dump_compiled_kernels() {
+        use opencl3::context::Context;
+        use opencl3::program::Program;
+        let out = std::env::var("KERNEL_DUMP").expect("set KERNEL_DUMP to the output file");
+        let device = *opencl::devices().unwrap().first().expect("no GPU");
+        let ctx = Context::from_device(&device).unwrap();
+        let program = Program::create_and_build_from_source(&ctx, opencl::SRC, &opencl::build_options()).unwrap();
+        std::fs::write(out, &program.get_binaries().unwrap()[0]).unwrap();
+    }
+
+    /// When CUDA fails to start, the same GPU carries on through OpenCL.
+    pub fn run_with_broken_cuda(kind: &Kind, mask: &Mask, ctl: &Control) -> R<Outcome> {
+        let gpu = available_gpus(Api::Auto)?
+            .into_iter()
+            .find_map(|g| match g {
+                Gpu::Cuda { device, opencl: Some(cl) } => Some(Gpu::Cuda { device: device.unusable(), opencl: Some(cl) }),
+                _ => None,
+            })
+            .ok_or("no NVIDIA GPU with both CUDA and OpenCL")?;
+        run_on(&[gpu], kind, mask, ctl, None)
+    }
+
     /// The multi-device path, exercised with the first GPU opened twice.
-    pub fn run_on_two_contexts(kind: &Kind, mask: &Mask, ctl: &Control) -> R<Outcome> {
-        let id = *get_all_devices(CL_DEVICE_TYPE_GPU).map_err(|e| e.to_string())?.first().ok_or("no GPU")?;
-        run_on(&[Device::new(id), Device::new(id)], kind, mask, ctl, None)
+    pub fn run_on_two_contexts(kind: &Kind, mask: &Mask, api: Api, ctl: &Control) -> R<Outcome> {
+        let first = available_gpus(api)?.swap_remove(0);
+        run_on(&[first.clone(), first], kind, mask, ctl, None)
     }
 }

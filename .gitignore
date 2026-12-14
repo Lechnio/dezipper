@@ -1,6 +1,9 @@
 # Build output
 /target/
 
+# Build tools fetched per project (scripts/cargo.ps1)
+/.tools/
+
 # Files dezipper writes next to the archives it analyzes
 *.hash
 *.dezipper-resume

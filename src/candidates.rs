@@ -24,8 +24,19 @@ impl Mask {
         (self.min..=self.max).map(|n| self.count(n)).sum()
     }
 
+    /// `total()`, or `None` if it does not fit in a u128 (then nothing else works).
+    pub fn checked_total(&self) -> Option<u128> {
+        let base = self.charset.len() as u128;
+        (self.min..=self.max).try_fold(0u128, |sum, len| sum.checked_add(base.checked_pow(len as u32)?))
+    }
+
     pub fn count(&self, len: usize) -> u128 {
         (self.charset.len() as u128).pow(len as u32)
+    }
+
+    /// The keyspace in search order as (candidates, cost of one), length by length.
+    pub fn workload(&self, cost_of_length: impl Fn(usize) -> f64) -> Vec<(u128, f64)> {
+        (self.min..=self.max).map(|len| (self.count(len), cost_of_length(len))).collect()
     }
 
     pub fn write(&self, len: usize, idx: u128, buf: &mut [u8]) -> usize {

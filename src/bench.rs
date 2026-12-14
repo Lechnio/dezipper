@@ -6,6 +6,8 @@
 //!   BENCH_ONLY=<name part>  only some formats
 //!   BENCH_GPU_ONLY=1        skip the CPU
 //!   BENCH_GPU_SECONDS=<s>   minimum GPU run (default 10)
+//!   BENCH_GPU_API=cuda|opencl  one GPU API (default: auto)
+//!   BENCH_LEN=<n>           one password length instead of growing ones
 
 use crate::archive::Kind;
 use crate::candidates::Mask;
@@ -26,6 +28,13 @@ fn len_for(rate: f64, seconds: f64) -> usize {
 /// Runs `attack` on growing masks until one takes at least `min_seconds`, so
 /// that start-up (threads, OpenCL context, kernel build) is a small share; returns H/s.
 fn rate(min_seconds: f64, mut attack: impl FnMut(&Mask) -> Outcome) -> f64 {
+    // a fixed length compares runs exactly (for 7z and RAR 3.x the cost depends on it)
+    if let Some(len) = std::env::var("BENCH_LEN").ok().and_then(|l| l.parse().ok()) {
+        let mask = bench_mask(len);
+        let t = Instant::now();
+        assert!(matches!(attack(&mask), Outcome::Exhausted));
+        return mask.total() as f64 / t.elapsed().as_secs_f64();
+    }
     let mut len = 1;
     loop {
         let mask = bench_mask(len);
@@ -87,12 +96,17 @@ fn bench_all() {
     let only = std::env::var("BENCH_ONLY").unwrap_or_default();
     let skip_cpu = std::env::var("BENCH_GPU_ONLY").is_ok();
     let gpu_seconds = std::env::var("BENCH_GPU_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
+    let api = match std::env::var("BENCH_GPU_API").as_deref() {
+        Ok("cuda") => crate::gpu::Api::Cuda,
+        Ok("opencl") => crate::gpu::Api::Opencl,
+        _ => crate::gpu::Api::Auto,
+    };
     println!("{:<16} {:>16} {:>16}", "format", "CPU H/s", "GPU H/s");
     for (name, kind) in realistic_formats().into_iter().filter(|(n, _)| n.contains(&only)) {
         let ctl = Control::default();
         let cpu = if skip_cpu { 0.0 } else { rate(3.0, |m| crate::cpu::run_mask(&kind, m, threads, &ctl, None)) };
         let gpu = match crate::gpu::unsupported_reason(&kind, &bench_mask(1)) {
-            None => format!("{:.0}", rate(gpu_seconds, |m| crate::gpu::run_mask(&kind, m, &ctl, None).expect("GPU"))),
+            None => format!("{:.0}", rate(gpu_seconds, |m| crate::gpu::run_mask(&kind, m, api, &ctl, None).expect("GPU"))),
             Some(_) => "-".into(),
         };
         println!("BENCH {name:<16} {cpu:>16.0} {gpu:>16}");
@@ -214,16 +228,25 @@ mod targets {
 
     /// A ZipCrypto file of `size` uncompressed bytes.
     pub fn zip_crypto_sized(deflate: bool, size: u32) -> Kind {
+        zip_crypto_for(PASSWORD, deflate, size)
+    }
+
+    pub fn zip_crypto_for(password: &[u8], deflate: bool, size: u32) -> Kind {
         let plain: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 & 0x3f).collect();
-        let crc = crc32fast::hash(&plain);
-        let body = if deflate {
-            use std::io::Write;
-            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(&plain).unwrap();
-            e.finish().unwrap()
-        } else {
-            plain.clone()
-        };
+        zip_crypto_of(password, deflate, &plain)
+    }
+
+    pub fn deflated(plain: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(plain).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// A ZipCrypto file holding `plain`.
+    pub fn zip_crypto_of(password: &[u8], deflate: bool, plain: &[u8]) -> Kind {
+        let crc = crc32fast::hash(plain);
+        let body = if deflate { deflated(plain) } else { plain.to_vec() };
         let mut stream = vec![0x11u8; 11];
         stream.push((crc >> 24) as u8);
         stream.extend_from_slice(&body);
@@ -233,7 +256,7 @@ mod targets {
             *k1 = k1.wrapping_add(*k0 & 0xff).wrapping_mul(134_775_813).wrapping_add(1);
             *k2 = crc_byte(*k2, (*k1 >> 24) as u8);
         };
-        for &c in PASSWORD {
+        for &c in password {
             update(c, &mut k0, &mut k1, &mut k2);
         }
         let data = stream
@@ -298,11 +321,13 @@ fn known_start_on_cpu() {
 #[test]
 #[ignore]
 fn known_start_on_gpu() {
-    let ctl = Control::default();
-    let run = |kind: &Kind| crate::gpu::run_mask(kind, &small_mask(), &ctl, None).expect("GPU");
-    assert_found(run(&with_known_start(&synthetic_start())), &ctl);
-    assert!(matches!(run(&with_known_start(b"%PDF-")), Outcome::Exhausted));
-    assert_eq!(ctl.possible.take().1, 0, "a wrong header must reject the password");
+    for api in gpu_apis() {
+        let ctl = Control::default();
+        let run = |kind: &Kind| crate::gpu::run_mask(kind, &small_mask(), api, &ctl, None).expect("GPU");
+        assert_found(run(&with_known_start(&synthetic_start())), &ctl);
+        assert!(matches!(run(&with_known_start(b"%PDF-")), Outcome::Exhausted));
+        assert_eq!(ctl.possible.take().1, 0, "a wrong header must reject the password");
+    }
 }
 
 /// Found outright, or (for a CRC-only match) among the possible passwords.
@@ -397,23 +422,81 @@ fn cpu_finds_with_dictionary() {
     assert_found(crate::cpu::run_dict(&targets::zip_aes(32), &dict, 4, &ctl, None), &ctl);
 }
 
+/// The GPU APIs this computer offers; each GPU test runs on all of them.
+fn gpu_apis() -> Vec<crate::gpu::Api> {
+    let all = [crate::gpu::Api::Cuda, crate::gpu::Api::Opencl, crate::gpu::Api::Auto];
+    let apis: Vec<_> = all.into_iter().filter(|&api| crate::gpu::available(api)).collect();
+    assert!(!apis.is_empty(), "no GPU API available");
+    println!("GPU APIs tested: {apis:?}");
+    apis
+}
+
 #[test]
 #[ignore]
 fn gpu_finds() {
-    for (_, kind) in every_format() {
-        if crate::gpu::unsupported_reason(&kind, &small_mask()).is_none() {
-            let ctl = Control::default();
-            assert_found(crate::gpu::run_mask(&kind, &small_mask(), &ctl, None).expect("GPU"), &ctl);
+    for api in gpu_apis() {
+        for (name, kind) in every_format() {
+            if crate::gpu::unsupported_reason(&kind, &small_mask()).is_none() {
+                let ctl = Control::default();
+                let out = crate::gpu::run_mask(&kind, &small_mask(), api, &ctl, None).unwrap_or_else(|e| panic!("{api:?} {name}: {e}"));
+                assert_found(out, &ctl);
+            }
         }
     }
 }
 
 #[test]
 #[ignore]
+fn gpu_falls_back_to_opencl() {
+    let ctl = Control::default();
+    assert_found(crate::gpu::tests::run_with_broken_cuda(&targets::zip_aes(16), &small_mask(), &ctl).expect("GPU"), &ctl);
+}
+
+#[test]
+#[ignore]
 fn gpu_finds_on_two_devices() {
-    for kind in [targets::rar5(), targets::rar3_hp(), targets::zip_crypto(true)] {
+    for api in gpu_apis() {
+        for kind in [targets::rar5(), targets::rar3_hp(), targets::zip_crypto(true)] {
+            let ctl = Control::default();
+            assert_found(crate::gpu::tests::run_on_two_contexts(&kind, &small_mask(), api, &ctl).expect("GPU"), &ctl);
+        }
+    }
+}
+
+/// A length with more than 2^64 candidates (95^12): resumed just before a
+/// password whose index crosses into a new piece of the kernels' index.
+#[test]
+#[ignore]
+fn gpu_finds_beyond_u64() {
+    let password = b"~}         x";
+    let mask = Mask { charset: (b' '..=b'~').collect(), min: 12, max: 12 };
+    let idx = password.iter().fold(0u128, |i, &c| i * 95 + (c - b' ') as u128);
+    let kind = targets::zip_crypto_for(password, true, 300_000);
+    for api in gpu_apis() {
         let ctl = Control::default();
-        assert_found(crate::gpu::tests::run_on_two_contexts(&kind, &small_mask(), &ctl).expect("GPU"), &ctl);
+        let resume = crate::state::Resume { len: 12, idx: idx - 3_000_000_000 };
+        match crate::gpu::run_mask(&kind, &mask, api, &ctl, Some(resume)).expect("GPU") {
+            Outcome::Found(pw) => assert_eq!(pw.as_bytes(), password, "{api:?}"),
+            _ => panic!("{api:?}: not found"),
+        }
+    }
+}
+
+/// The GPU deflate filter on each deflate block type: stored (incompressible
+/// data), fixed Huffman (a few bytes) and dynamic Huffman (a large file).
+#[test]
+#[ignore]
+fn gpu_finds_every_deflate_block_type() {
+    let noise: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let few = b"abcabcabc".to_vec();
+    let many: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 & 0x3f).collect();
+    for (plain, block_type) in [(noise, 0), (few, 1), (many, 2)] {
+        assert_eq!((targets::deflated(&plain)[0] >> 1) & 3, block_type);
+        let kind = targets::zip_crypto_of(PASSWORD, true, &plain);
+        for api in gpu_apis() {
+            let ctl = Control::default();
+            assert_found(crate::gpu::run_mask(&kind, &small_mask(), api, &ctl, None).expect("GPU"), &ctl);
+        }
     }
 }
 

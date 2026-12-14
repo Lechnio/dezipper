@@ -52,6 +52,19 @@ pub enum Kind {
     SevenZip(Box<crate::sevenzip::SevenZip>),
 }
 
+impl Kind {
+    /// The relative cost of testing one password of this length. Only the
+    /// stream-hashing KDFs (RAR 3.x, 7z) hash the password in every round, so
+    /// their cost grows with its length; the others hash it once.
+    pub fn cost_of_length(&self, len: usize) -> f64 {
+        match self {
+            Kind::SevenZip(sz) => (sz.salt.len() + 2 * len + 8) as f64,
+            Kind::Rar3Hp { .. } | Kind::Rar3File { .. } => (2 * len + 11) as f64,
+            _ => 1.0,
+        }
+    }
+}
+
 pub struct Target {
     pub format: &'static str,
     pub method: String,

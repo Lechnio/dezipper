@@ -12,17 +12,19 @@ use std::thread;
 use std::time::Duration;
 
 pub fn run_mask(kind: &Kind, mask: &Mask, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
-    run(kind, &MaskJobs::new(mask, cpu_batch(kind)), threads, ctl, resume)
+    let workload = mask.workload(|len| kind.cost_of_length(len));
+    run(kind, &MaskJobs::new(mask, cpu_batch(kind)), workload, threads, ctl, resume)
 }
 
 pub fn run_dict(kind: &Kind, dict: &Dict, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
-    run(kind, &DictJobs::new(dict, cpu_batch(kind)), threads, ctl, resume)
+    let workload = vec![(dict.total(), 1.0)];
+    run(kind, &DictJobs::new(dict, cpu_batch(kind)), workload, threads, ctl, resume)
 }
 
 /// Workers take jobs in increasing order and always finish the job they took,
 /// so once all of them have exited, every job below `next` has been fully
 /// tested: that is the exact resume point.
-fn run<J: Jobs>(kind: &Kind, jobs: &J, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
+fn run<J: Jobs>(kind: &Kind, jobs: &J, workload: Vec<(u128, f64)>, threads: usize, ctl: &Control, resume: Option<Resume>) -> Outcome {
     let first = resume.map(|r| jobs.job_of(r)).unwrap_or(0);
     let skipped = jobs.candidates_before(first);
     let next = AtomicU64::new(first);
@@ -50,7 +52,7 @@ fn run<J: Jobs>(kind: &Kind, jobs: &J, threads: usize, ctl: &Control, resume: Op
                 running.fetch_sub(1, Ordering::Release);
             });
         }
-        let mut progress = Progress::new(jobs.candidates_before(jobs.count()), skipped);
+        let mut progress = Progress::new(workload, skipped);
         while running.load(Ordering::Acquire) > 0 {
             thread::sleep(Duration::from_millis(200));
             progress.update(skipped + tested.load(Ordering::Relaxed) as u128);

@@ -74,9 +74,12 @@ struct Cli {
     /// Compute on the CPU, all threads (default)
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
-    /// Compute on the GPU via OpenCL
+    /// Compute on the GPU (CUDA on NVIDIA, OpenCL on the others)
     #[arg(long)]
     gpu: bool,
+    /// GPU API: auto = CUDA on NVIDIA when available, otherwise OpenCL
+    #[arg(long, value_enum, value_name = "API", default_value = "auto")]
+    gpu_api: gpu::Api,
     /// Number of CPU threads (default: all)
     #[arg(long, value_name = "N")]
     threads: Option<usize>,
@@ -175,7 +178,11 @@ impl Plan {
                 if max > Mask::MAX_LEN {
                     return Err(format!("--max can be at most {}", Mask::MAX_LEN));
                 }
-                Attack::Mask(Mask { charset, min, max })
+                let mask = Mask { charset, min, max };
+                if mask.checked_total().is_none() {
+                    return Err("The mask has more than 2^128 (about 3.4 * 10^38) combinations, the most dezipper can number".into());
+                }
+                Attack::Mask(mask)
             }
             (None, None) => return Ok(None),
         };
@@ -261,7 +268,7 @@ fn run(cli: &Cli) -> i32 {
         None => plan.attack.signature(),
     };
     let resume = resume_point(cli, cached.as_ref(), &signature);
-    let (outcome, total) = match launch(kind, &plan, &ctl, resume) {
+    let (outcome, total) = match launch(kind, &plan, cli.gpu_api, &ctl, resume) {
         Ok(r) => r,
         Err(e) => {
             error!("{e}");
@@ -444,7 +451,7 @@ fn resume_point(cli: &Cli, cached: Option<&State>, signature: &str) -> Option<Re
 }
 
 /// Runs the attack; returns the outcome and the size of the keyspace.
-fn launch(kind: &Kind, plan: &Plan, ctl: &Control, resume: Option<Resume>) -> Result<(Outcome, u128), String> {
+fn launch(kind: &Kind, plan: &Plan, api: gpu::Api, ctl: &Control, resume: Option<Resume>) -> Result<(Outcome, u128), String> {
     match &plan.attack {
         Attack::Dictionary(path) => {
             if plan.gpu {
@@ -474,7 +481,7 @@ fn launch(kind: &Kind, plan: &Plan, ctl: &Control, resume: Option<Resume>) -> Re
                 warn!("GPU mode does not support this archive ({reason}) - using the CPU");
             }
             let outcome = if plan.gpu && gpu_reason.is_none() {
-                gpu::run_mask(kind, mask, ctl, resume).map_err(|e| format!("GPU: {e}\nTry --cpu (works without an OpenCL driver)."))?
+                gpu::run_mask(kind, mask, api, ctl, resume).map_err(|e| format!("GPU: {e}\nTry --cpu (works without a GPU driver)."))?
             } else {
                 info!("CPU mode    : {} threads", plan.threads);
                 if matches!(kind, Kind::Rar3Hp { .. } | Kind::Rar3File { .. }) {

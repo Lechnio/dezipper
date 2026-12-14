@@ -20,8 +20,9 @@ jobs:
       - name: Rust toolchain
         run: rustup update stable --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release --locked
+      - name: Build (with the CUDA kernels)
+        shell: pwsh
+        run: ./scripts/cargo.ps1 build --release --locked
       - name: Upload dezipper.exe
         uses: actions/upload-artifact@v4
         with:

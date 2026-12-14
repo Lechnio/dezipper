@@ -1,35 +1,27 @@
 // Author: Lechnio (https://github.com/Lechnio)
-//! One GPU device: builds the kernels, runs batches from the shared queue and
-//! confirms on the CPU what each batch found.
+//! One GPU: runs batches from the shared queue through its `Engine` (OpenCL or
+//! CUDA, chosen at compile time per worker) and confirms on the CPU what each
+//! batch found.
 
-use super::formats::FormatArgs;
-use super::queue::{Batch, WorkQueue};
-use super::{KDF_MAX_PW, R, SEVENZIP_MAX_SALT, candidates_per_item};
+use super::R;
+use super::engine::Engine;
+use super::limits::HIT_CAP;
+use super::queue::{Batch, Start, WorkQueue};
 use crate::archive::Kind;
 use crate::candidates::Mask;
 use crate::check::{accept, rar3_key_matches, sevenzip_key_matches};
 use crate::state::Control;
-use opencl3::command_queue::CommandQueue;
-use opencl3::context::Context;
-use opencl3::device::Device;
-use opencl3::kernel::{ExecuteKernel, Kernel};
-use opencl3::memory::{Buffer, CL_MEM_READ_WRITE};
-use opencl3::program::Program;
-use opencl3::types::{CL_BLOCKING, cl_uint, cl_ulong};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
 
-const SRC: &str = include_str!("../kernels.cl");
-/// Filter hits one batch can report; ZipCrypto's filter passes roughly one candidate in 10^4.
-const HIT_CAP: usize = 1 << 20;
 const TARGET_BATCH_SECONDS: f64 = 1.0;
 const MIN_BATCH: u64 = 1 << 12;
 /// The RAR 3.x and 7z kernels return a derived key (8 words) for every
 /// candidate instead of filter hits, so their batches are capped.
 const MAX_KEY_BATCH: u64 = 1 << 20;
-pub(super) const KEY_OUTPUT_WORDS: usize = 8;
+const KEY_OUTPUT_WORDS: usize = 8;
 /// Work-items per compute unit in the first batch: enough to fill the GPU at once.
 const FIRST_BATCH_PER_CU: u64 = 2048;
 
@@ -45,47 +37,64 @@ pub(super) struct WorkerCtx<'a> {
     pub quit: &'a AtomicBool,
 }
 
-pub(super) struct Worker {
-    queue: CommandQueue,
-    kernel: Kernel,
-    local: usize,
-    args: FormatArgs,
-    charset: Buffer<u8>,
-    result: Buffer<cl_uint>,
-    batch: u64,
-    max_batch: u64,
-    _ctx: Context,
+/// One speed test launch: long enough to be measured, short enough not to be noticed.
+const SPEED_TEST_SECONDS: f64 = 0.1;
+
+/// Which of two engines for the same GPU runs the kernel faster, for
+/// passwords of `len` characters: true for `a`. The launches take turns, as
+/// other programs using the GPU slow down whichever runs at the time, and each
+/// engine's best launch counts. Their results are ignored.
+pub(super) fn first_is_faster<A: Engine, B: Engine>(a: &mut A, b: &mut B, len: usize, max_items: u64) -> R<(bool, f64)> {
+    let items = speed_test_size(a, len, max_items)?;
+    timed(b, len, items)?;
+    let (mut best_a, mut best_b) = (0f64, 0f64);
+    for _ in 0..3 {
+        best_a = best_a.max(timed(a, len, items)?);
+        best_b = best_b.max(timed(b, len, items)?);
+    }
+    Ok((best_a >= best_b, best_a / best_b))
 }
 
-impl Worker {
-    pub fn new(dev: &Device, kind: &Kind, mask: &Mask) -> R<Self> {
-        let ctx = Context::from_device(dev).map_err(|e| format!("OpenCL context: {e}"))?;
-        let options = format!("-D HIT_CAP={HIT_CAP}u -D KDF_MAX_PW={KDF_MAX_PW} -D SEVENZIP_MAX_SALT={SEVENZIP_MAX_SALT}");
-        let program = Program::create_and_build_from_source(&ctx, SRC, &options).map_err(|e| format!("kernel compilation:\n{e}"))?;
-        let queue = CommandQueue::create_default_with_properties(&ctx, 0, 0).map_err(|e| format!("OpenCL queue: {e}"))?;
-        let args = FormatArgs::new(kind, &ctx)?;
-        let kernel = Kernel::create(&program, args.kernel_name()).map_err(|e| format!("kernel {}: {e}", args.kernel_name()))?;
+/// Work-items in a launch of about SPEED_TEST_SECONDS (after a warm-up): grows
+/// until a launch is long enough to time, then scales to the target, as
+/// growing by steps can overshoot it up to 4 times (seconds of start-up).
+fn speed_test_size<E: Engine>(engine: &mut E, len: usize, max_items: u64) -> R<u64> {
+    let mut items = (engine.compute_units() * 256).clamp(1, max_items);
+    timed(engine, len, items)?;
+    loop {
+        let speed = timed(engine, len, items)?;
+        if items == max_items || items as f64 / speed >= SPEED_TEST_SECONDS / 4.0 {
+            return Ok(((speed * SPEED_TEST_SECONDS) as u64).clamp(1, max_items));
+        }
+        items = (items * 4).min(max_items);
+    }
+}
 
-        let per_item = candidates_per_item(kind, mask);
-        // Hit ids must fit in u32; key-returning kernels need room for one output per item.
-        let (max_batch, result_words) = if args.returns_keys() {
-            (MAX_KEY_BATCH, MAX_KEY_BATCH as usize * KEY_OUTPUT_WORDS)
-        } else {
-            (u32::MAX as u64 / per_item, HIT_CAP + 1)
-        };
-        let result = unsafe { Buffer::<cl_uint>::create(&ctx, CL_MEM_READ_WRITE, result_words, std::ptr::null_mut()) }
-            .map_err(|e| e.to_string())?;
-        Ok(Worker {
-            local: work_group_size(&kernel, dev),
-            charset: super::formats::const_buf(&ctx, &mask.charset)?,
-            queue,
-            kernel,
-            args,
-            result,
-            batch: (dev.max_compute_units().unwrap_or(1) as u64 * FIRST_BATCH_PER_CU).clamp(MIN_BATCH.min(max_batch), max_batch),
-            max_batch,
-            _ctx: ctx,
-        })
+/// Work-items per second of one launch.
+fn timed<E: Engine>(engine: &mut E, len: usize, items: u64) -> R<f64> {
+    let started = Instant::now();
+    engine.launch(len, Start::ANY, items)?;
+    engine.finish()?;
+    Ok(items as f64 / started.elapsed().as_secs_f64().max(1e-6))
+}
+
+/// The largest batch and the result buffer it needs: hit ids must fit in u32;
+/// key-returning kernels need room for one key per item.
+pub(super) fn result_layout(returns_keys: bool, per_item: u64) -> (u64, usize) {
+    if returns_keys { (MAX_KEY_BATCH, MAX_KEY_BATCH as usize * KEY_OUTPUT_WORDS) } else { (u32::MAX as u64 / per_item, HIT_CAP + 1) }
+}
+
+pub(super) struct Worker<E: Engine> {
+    engine: E,
+    returns_keys: bool,
+    batch: u64,
+    max_batch: u64,
+}
+
+impl<E: Engine> Worker<E> {
+    pub fn new(engine: E, returns_keys: bool, max_batch: u64) -> Self {
+        let batch = (engine.compute_units() * FIRST_BATCH_PER_CU).clamp(MIN_BATCH.min(max_batch), max_batch);
+        Worker { engine, returns_keys, batch, max_batch }
     }
 
     /// A pipeline: while the GPU runs batch k+1, the CPU confirms the results
@@ -97,7 +106,7 @@ impl Worker {
             let keep_going = !c.ctl.stopped() && !c.quit.load(Ordering::Relaxed);
             let next = if keep_going { c.queue.take(self.batch) } else { None };
             if let Some(b) = &next {
-                self.enqueue(c.mask, b)?;
+                self.engine.launch(b.len, c.queue.start(b.first_item), b.items)?;
             }
             if let Some((b, results)) = pending.take() {
                 if let Some(pw) = self.confirm(c, &b, &results) {
@@ -108,70 +117,46 @@ impl Worker {
                 c.tested.fetch_add(b.items * c.queue.per_item, Ordering::Relaxed);
             }
             let Some(b) = next else { return Ok(()) };
-            self.queue.finish().map_err(|e| e.to_string())?;
-            let results = if self.args.returns_keys() { self.read_keys(b.items)? } else { self.read_hits()? };
+            self.engine.finish()?;
+            let results = if self.returns_keys { self.read_keys(b.items)? } else { self.read_hits()? };
+            // Sized by the items the batch really had: the last batch of a
+            // length can be far smaller than asked for. At most x4 per step.
+            let wanted = (b.items as f64 * TARGET_BATCH_SECONDS / started.elapsed().as_secs_f64().max(1e-4)) as u64;            self.batch = wanted.min(self.batch.saturating_mul(4)).clamp(MIN_BATCH.min(self.max_batch), self.max_batch);
             pending = Some((b, results));
-            // At most x4 per step, so one unusually fast batch cannot overshoot.
-            let factor = (TARGET_BATCH_SECONDS / started.elapsed().as_secs_f64().max(1e-4)).min(4.0);
-            self.batch = ((self.batch as f64 * factor) as u64).clamp(MIN_BATCH.min(self.max_batch), self.max_batch);
         }
-    }
-
-    /// Queues the kernel for batch `b` without waiting for it.
-    fn enqueue(&mut self, mask: &Mask, b: &Batch) -> R<()> {
-        if !self.args.returns_keys() {
-            unsafe { self.queue.enqueue_write_buffer(&mut self.result, CL_BLOCKING, 0, &[0u32], &[]) }.map_err(|e| e.to_string())?;
-        }
-        let mut exec = ExecuteKernel::new(&self.kernel);
-        unsafe {
-            exec.set_arg(&self.charset)
-                .set_arg(&(mask.charset.len() as cl_uint))
-                .set_arg(&(b.len as cl_uint))
-                .set_arg(&(b.first_item as cl_ulong))
-                .set_arg(&(b.items as cl_ulong));
-            self.args.bind(&mut exec);
-            exec.set_arg(&self.result)
-                .set_global_work_size((b.items as usize).div_ceil(self.local) * self.local)
-                .set_local_work_size(self.local)
-                .enqueue_nd_range(&self.queue)
-                .map_err(|e| e.to_string())?;
-        }
-        self.queue.flush().map_err(|e| e.to_string())
     }
 
     /// Ids of the candidates that passed the kernel's filter.
-    fn read_hits(&self) -> R<Vec<u32>> {
+    fn read_hits(&mut self) -> R<Vec<u32>> {
         let mut count = [0u32];
-        unsafe { self.queue.enqueue_read_buffer(&self.result, CL_BLOCKING, 0, &mut count, &[]) }.map_err(|e| e.to_string())?;
+        self.engine.read(0, &mut count)?;
         let hits = count[0] as usize;
-        if hits == 0 {
-            return Ok(vec![]);
-        }
         if hits > HIT_CAP {
             crate::warn!("Too many filter hits in one batch ({hits}) - some were not verified; reduce the mask or use --cpu");
         }
         let mut ids = vec![0u32; hits.min(HIT_CAP)];
-        let offset = std::mem::size_of::<u32>();
-        unsafe { self.queue.enqueue_read_buffer(&self.result, CL_BLOCKING, offset, &mut ids, &[]) }.map_err(|e| e.to_string())?;
+        if !ids.is_empty() {
+            self.engine.read(1, &mut ids)?;
+        }
         Ok(ids)
     }
 
-    fn read_keys(&self, items: u64) -> R<Vec<u32>> {
+    fn read_keys(&mut self, items: u64) -> R<Vec<u32>> {
         let mut words = vec![0u32; items as usize * KEY_OUTPUT_WORDS];
-        unsafe { self.queue.enqueue_read_buffer(&self.result, CL_BLOCKING, 0, &mut words, &[]) }.map_err(|e| e.to_string())?;
+        self.engine.read(0, &mut words)?;
         Ok(words)
     }
 
     /// Checks a batch's results on all CPU threads: filter hits get the full
     /// check, derived keys first the cheap one that follows the key derivation.
     fn confirm(&self, c: &WorkerCtx, b: &Batch, results: &[u32]) -> Option<String> {
-        let first = b.first_item as u128 * c.queue.per_item as u128;
+        let first = b.first_item * c.queue.per_item as u128;
         let full_check = |idx: u128| {
             let mut buf = [0u8; Mask::MAX_LEN];
             let l = c.mask.write(b.len, idx, &mut buf);
             accept(c.kind, &buf[..l], &c.ctl.possible).then(|| String::from_utf8_lossy(&buf[..l]).into_owned())
         };
-        if self.args.returns_keys() {
+        if self.returns_keys {
             let keys = results.as_chunks::<KEY_OUTPUT_WORDS>().0;
             parallel_find(keys, |i, out| if derived_key_matches(c.kind, out) { full_check(first + i as u128) } else { None })
         } else {
@@ -217,16 +202,4 @@ fn derived_key_matches(kind: &Kind, out: &[u32; KEY_OUTPUT_WORDS]) -> bool {
             rar3_key_matches(kind, &key, &iv)
         }
     }
-}
-
-/// An explicit work-group size: left to the driver, an odd global size can
-/// make it choose tiny groups and leave most of the GPU idle.
-fn work_group_size(kernel: &Kernel, dev: &Device) -> usize {
-    // a kernel declaring reqd_work_group_size must run with exactly that size
-    if let Some(&required) = kernel.get_compile_work_group_size(dev.id()).ok().as_ref().and_then(|s| s.first()).filter(|&&s| s > 0) {
-        return required;
-    }
-    let multiple = kernel.get_work_group_size_multiple(dev.id()).unwrap_or(32).max(1);
-    let max = kernel.get_work_group_size(dev.id()).unwrap_or(256).max(1);
-    (256.min(max) / multiple * multiple).max(1)
 }
